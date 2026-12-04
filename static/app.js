@@ -557,6 +557,7 @@ const syncResourceTypeControls = (form) => {
     const selected = controls.find((control) =>
       control instanceof HTMLInputElement && control.checked
     );
+    const linkSelected = selected instanceof HTMLInputElement && selected.value === "link";
     const playlistSelected = selected instanceof HTMLInputElement && selected.value === "playlist";
     const urlListSelected = selected instanceof HTMLInputElement && selected.value === "url_list";
     form.querySelectorAll("[data-resource-link]").forEach((field) => {
@@ -569,7 +570,7 @@ const syncResourceTypeControls = (form) => {
       field.hidden = !urlListSelected;
     });
     form.querySelectorAll("[data-resource-import-offset]").forEach((field) => {
-      field.hidden = !(playlistSelected || urlListSelected);
+      field.hidden = !(linkSelected || playlistSelected || urlListSelected);
     });
   };
 

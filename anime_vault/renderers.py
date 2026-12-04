@@ -235,7 +235,8 @@ def playlist_episode_offset(anime: dict[str, Any]) -> int:
 
 
 def display_episode_number(anime: dict[str, Any], episode_number: int) -> int:
-    if anime.get("resource_type") == "playlist":
+    resource_type = anime.get("resource_type", "link")
+    if anime.get("playback_mode") != "local" and resource_type in {"link", "playlist"}:
         return episode_number + playlist_episode_offset(anime)
     return episode_number
 

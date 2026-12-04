@@ -3,9 +3,26 @@ from __future__ import annotations
 import unittest
 
 from anime_vault.playlists import convert_urls_to_m3u8, parse_m3u8_upload
+from anime_vault.renderers import display_episode_number
 
 
 class ParseM3U8UploadTests(unittest.TestCase):
+    def test_display_episode_offset_applies_to_online_link_resources(self) -> None:
+        anime = {
+            "resource_type": "link",
+            "playback_mode": "online",
+            "playlist_episode_offset": 3,
+        }
+
+        self.assertEqual(display_episode_number(anime, 1), 4)
+        self.assertEqual(
+            display_episode_number(
+                {**anime, "playback_mode": "local"},
+                1,
+            ),
+            1,
+        )
+
     def test_convert_urls_matches_script_numbering_and_prefix(self) -> None:
         payload = convert_urls_to_m3u8(
             "https://example.com/1.mp4\n\nhttps://example.com/2.mp4\n",
