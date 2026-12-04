@@ -5,52 +5,90 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Anime Vault</title>
   <meta name="description" content="番剧观看管理网页，提供海报墙与详情页浏览体验。">
-  <link rel="stylesheet" href="/static/styles.css?v=20260914-backup-connection">
-  <script defer src="/static/backup-client.js?v=20260914-backup-connection"></script>
-  <script defer src="/static/app.js?v=20260914-backup-connection"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261204-redesign">
+  <script defer src="/static/backup-client.js?v=20261204-redesign"></script>
+  <script defer src="/static/app.js?v=20261204-redesign"></script>
 </head>
 <body class="catalog-page">
   <div class="page-shell">
-    <header class="hero">
-      <div class="hero__copy">
-        <p class="eyebrow">ANIME VAULT</p>
-        <h1>Anime Vault</h1>
-        <p class="hero__text">
-          当前馆藏 <span id="catalogCount">{{TOTAL_COUNT}}</span> 部作品。点击海报进入详情页，查看简介、主要演员与主题关键词。
-        </p>
+    <header class="topbar">
+      <div class="topbar__brand">
+        <a class="topbar__logo" href="/" aria-label="Anime Vault 首页">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+            <path d="M10 9l5 3-5 3V9z" fill="currentColor" stroke="none"></path>
+          </svg>
+        </a>
+        <div class="topbar__title-group">
+          <h1 class="topbar__title">Anime Vault</h1>
+          <span class="topbar__count">馆藏 <span id="catalogCount">{{TOTAL_COUNT}}</span> 部</span>
+        </div>
       </div>
-      <div class="hero__tools">
-        <label class="search-box" for="searchInput">
-          <span>快速筛选</span>
-          <input id="searchInput" type="search" placeholder="输入标题、题材或关键词">
-        </label>
-        <a class="quick-create-link" href="/anime/new" target="_blank" rel="noreferrer">新增番剧</a>
+
+      <div class="topbar__actions">
         <button
           class="subscription-copy-button"
           type="button"
           data-copy-subscription=""
           data-copy-value="{{ANIMEKO_SUBSCRIPTION_URL}}"
-        >一键复制animeko订阅</button>
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <span data-copy-label>一键复制animeko订阅</span>
+        </button>
+
+        <a class="quick-create-link" href="/anime/new" target="_blank" rel="noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14"></path>
+          </svg>
+          <span>新增番剧</span>
+        </a>
+
         {{PRIVACY_CONTROLS}}
         {{BACKUP_CONTROLS}}
-        <p class="hero__hint">搜索会即时过滤海报，不刷新页面。</p>
       </div>
     </header>
 
     <main>
-      <section class="section-head">
-        <div>
+      <section class="catalog-toolbar" aria-label="馆藏筛选与搜索">
+        <div class="catalog-toolbar__heading">
           <p class="section-head__eyebrow">Poster Wall</p>
-          <h2>番剧海报墙</h2>
+          <div class="catalog-toolbar__title-row">
+            <h2>番剧海报墙</h2>
+            <div class="filter-pills" role="group" aria-label="播放模式筛选">
+              <button class="filter-pill is-active" type="button" data-mode-filter="all">全部</button>
+              <button class="filter-pill" type="button" data-mode-filter="local">本地</button>
+              <button class="filter-pill" type="button" data-mode-filter="online">在线</button>
+            </div>
+          </div>
+          <p class="catalog-toolbar__subtitle">点击海报进入详情与选集播放，输入关键词即时筛选馆藏。</p>
         </div>
-        <p class="section-head__count"><span id="visibleCount">{{TOTAL_COUNT}}</span> / {{TOTAL_COUNT}}</p>
+
+        <div class="catalog-toolbar__controls">
+          <label class="search-box" for="searchInput">
+            <span class="search-box__icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.3-4.3"></path>
+              </svg>
+            </span>
+            <input id="searchInput" type="search" placeholder="搜索标题、副标题或关键词…">
+            <span class="search-box__kbd" aria-hidden="true">/</span>
+            <button class="search-box__clear" type="button" data-search-clear aria-label="清空搜索" hidden>✕</button>
+          </label>
+          <p class="section-head__count" title="当前显示 / 总馆藏"><span id="visibleCount">{{TOTAL_COUNT}}</span> / {{TOTAL_COUNT}}</p>
+        </div>
       </section>
 
       <section class="poster-grid" id="posterGrid">
         {{POSTER_CARDS}}
       </section>
 
-      <p class="empty-state" id="emptyState" hidden>没有匹配项，换个关键词试试。</p>
+      <div class="empty-state" id="emptyState" hidden>
+        没有找到匹配的番剧，换个关键词或切换筛选模式试试。
+      </div>
     </main>
   </div>
 </body>

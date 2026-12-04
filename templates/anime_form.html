@@ -4,14 +4,19 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{{FORM_TITLE}} - Anime Vault</title>
-  <meta name="description" content="新增番剧配置页面。">
-  <link rel="stylesheet" href="/static/styles.css?v=20260829-resource-mode-delete">
-  <script defer src="/static/app.js?v=20260829-resource-mode-delete"></script>
+  <meta name="description" content="新增或编辑番剧配置页面。">
+  <link rel="stylesheet" href="/static/styles.css?v=20261204-redesign">
+  <script defer src="/static/app.js?v=20261204-redesign"></script>
 </head>
 <body class="anime-form-page">
-  <div class="page-shell">
+  <div class="page-shell page-shell--form">
     <header class="detail-nav">
-      <a class="back-link" href="/">返回海报墙</a>
+      <a class="back-link" href="/">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m15 18-6-6 6-6"></path>
+        </svg>
+        <span>返回海报墙</span>
+      </a>
       <p class="eyebrow">{{FORM_EYEBROW}}</p>
     </header>
 
@@ -31,7 +36,7 @@
           <section class="editor-section">
             <div class="editor-section__head">
               <h2>基本信息</h2>
-              <p>填写详情页展示所需的全部内容。</p>
+              <p>填写详情页展示所需的作品信息、视觉海报与词条。</p>
             </div>
 
             <div class="editor-grid">
@@ -51,7 +56,7 @@
                 <span>发行信息</span>
                 <input name="release_info" type="text" value="{{RELEASE_INFO}}" placeholder="例如 2024 · Studio Name">
               </label>
-              <label class="editor-field">
+              <label class="editor-field editor-field--wide">
                 <span>制作公司</span>
                 <input name="studio" type="text" value="{{STUDIO}}">
               </label>
@@ -103,27 +108,27 @@
               </label>
               <label class="editor-field editor-field--wide">
                 <span>简介</span>
-                <textarea name="synopsis" rows="6">{{SYNOPSIS}}</textarea>
+                <textarea name="synopsis" rows="5">{{SYNOPSIS}}</textarea>
               </label>
               <label class="editor-field">
                 <span>剧集演员</span>
-                <textarea name="cast_text" rows="8" placeholder="每行一条，例如：&#10;主角 / 声优">{{CAST_TEXT}}</textarea>
+                <textarea name="cast_text" rows="6" placeholder="每行一条，例如：&#10;主角 / 声优">{{CAST_TEXT}}</textarea>
               </label>
               <label class="editor-field">
                 <span>关键词</span>
-                <textarea name="keyword_text" rows="8" placeholder="每行一个关键词，或用逗号分隔">{{KEYWORD_TEXT}}</textarea>
+                <textarea name="keyword_text" rows="6" placeholder="每行一个关键词，或用逗号分隔">{{KEYWORD_TEXT}}</textarea>
               </label>
               <label class="editor-field editor-field--wide">
                 <span>资料来源</span>
-                <textarea name="source_text" rows="6" placeholder="每行一条，格式：标签 | URL">{{SOURCE_TEXT}}</textarea>
+                <textarea name="source_text" rows="4" placeholder="每行一条，格式：标签 | URL">{{SOURCE_TEXT}}</textarea>
               </label>
             </div>
           </section>
 
           <section class="editor-section">
             <div class="editor-section__head">
-              <h2>资源</h2>
-              <p>选择手工配置链接，或上传 M3U8 播放列表自动生成剧集。</p>
+              <h2>资源配置</h2>
+              <p>选择手工配置链接，或上传 M3U8 播放列表 / 批量 URL 自动生成剧集。</p>
             </div>
 
             <div class="editor-grid">

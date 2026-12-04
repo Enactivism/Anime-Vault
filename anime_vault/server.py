@@ -1094,114 +1094,127 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{ep_title} - {title} - Anime Vault</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261204-redesign">
   <style>
-    * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-    body {{
-      background: #000;
-      color: #fff;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-    }}
-    .player-container {{
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      max-width: 1200px;
+    .playlist-player-shell {{
+      width: min(1240px, calc(100% - 32px));
       margin: 0 auto;
-      width: 100%;
-      padding: 12px;
+      padding: 20px 0 56px;
+      display: grid;
+      gap: 20px;
     }}
-    video {{
-      width: 100%;
-      max-height: 80vh;
-      background: #000;
-      border-radius: 8px;
-      outline: none;
+    .playlist-player-card {{
+      padding: 18px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-xl);
+      background: rgba(18, 22, 34, 0.85);
+      box-shadow: var(--shadow-lg);
+      display: grid;
+      gap: 16px;
     }}
-    .player-header {{
+    .playlist-player-head {{
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 12px 0;
+      gap: 12px;
       flex-wrap: wrap;
-      gap: 8px;
     }}
-    .player-header h2 {{
-      font-size: 18px;
-      font-weight: 600;
+    .playlist-player-head h1 {{
+      margin: 0;
+      font-size: clamp(1.15rem, 2.2vw, 1.55rem);
+      font-weight: 800;
+      color: var(--ink);
     }}
     .nav-links {{
       display: flex;
-      gap: 12px;
+      gap: 10px;
+      flex-wrap: wrap;
     }}
     .nav-link {{
-      color: #8ab4f8;
-      text-decoration: none;
-      padding: 6px 16px;
-      border: 1px solid #8ab4f8;
-      border-radius: 6px;
-      font-size: 14px;
-      transition: background 0.2s;
+      display: inline-flex;
+      align-items: center;
+      min-height: 36px;
+      padding: 0 14px;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--ink);
+      font-size: 0.84rem;
+      font-weight: 700;
+      transition: background-color 150ms ease, border-color 150ms ease;
     }}
     .nav-link:hover {{
-      background: #8ab4f8;
-      color: #000;
+      background: rgba(244, 63, 94, 0.16);
+      border-color: rgba(244, 63, 94, 0.55);
     }}
-    .back-link {{
-      color: #888;
-      text-decoration: none;
-      font-size: 14px;
-      padding: 6px 0;
-      display: inline-block;
+    .playlist-video {{
+      width: 100%;
+      max-height: 76vh;
+      aspect-ratio: 16 / 9;
+      background: #000;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--line);
+      outline: none;
     }}
-    .back-link:hover {{ color: #fff; }}
     .episode-grid {{
-      display: flex;
-      flex-wrap: wrap;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
       gap: 8px;
-      padding: 12px 0;
     }}
     .ep-btn {{
-      padding: 6px 14px;
-      border: 1px solid #444;
-      border-radius: 4px;
-      background: transparent;
-      color: #ccc;
-      cursor: pointer;
-      text-decoration: none;
-      font-size: 13px;
-      transition: all 0.2s;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 38px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink-soft);
+      font-size: 0.84rem;
+      font-weight: 750;
+      font-variant-numeric: tabular-nums;
+      transition: all 140ms ease;
     }}
-    .ep-btn:hover, .ep-btn.active {{
-      background: #8ab4f8;
-      color: #000;
-      border-color: #8ab4f8;
+    .ep-btn:hover {{
+      border-color: rgba(244, 63, 94, 0.55);
+      color: var(--ink);
+      background: var(--surface-2);
+    }}
+    .ep-btn.active {{
+      border-color: transparent;
+      background: linear-gradient(135deg, var(--accent), var(--accent-strong));
+      color: #fff;
+      box-shadow: 0 6px 18px rgba(244, 63, 94, 0.34);
     }}
   </style>
 </head>
 <body>
-  <div class="player-container">
-    <a class="back-link" href="/anime/{quote(slug)}">← 返回详情页</a>
-    <div class="player-header">
-      <h2>{title} - {ep_title}</h2>
-      <div class="nav-links">
-        {prev_link}
-        {next_link}
+  <div class="playlist-player-shell">
+    <header class="detail-nav">
+      <a class="back-link" href="/anime/{quote(slug)}">← 返回详情页</a>
+      <p class="eyebrow">PLAYLIST PLAYER</p>
+    </header>
+    <main class="playlist-player-card">
+      <div class="playlist-player-head">
+        <h1>{title} · {ep_title}</h1>
+        <div class="nav-links">
+          {prev_link}
+          {next_link}
+        </div>
       </div>
-    </div>
-    <video id="video-player" controls autoplay preload="metadata">
-      <source src="{video_url}" type="video/mp4">
-      您的浏览器不支持视频播放。
-    </video>
-    <div class="episode-grid">
+      <video id="video-player" class="playlist-video" controls autoplay preload="metadata">
+        <source src="{video_url}" type="video/mp4">
+        您的浏览器不支持视频播放。
+      </video>
+      <div class="episode-grid">
 '''
             for i in range(1, episode_count + 1):
                 active = "active" if i == episode_number else ""
                 display_episode = display_episode_number(anime, i)
                 page += '<a href="/anime/' + quote(slug) + '/episode/' + str(i) + '" class="ep-btn ' + active + '">' + str(display_episode) + '</a>'
             page += '''    </div>
+    </main>
   </div>
   <script>
     // 记住播放进度

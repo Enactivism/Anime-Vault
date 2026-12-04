@@ -33,13 +33,14 @@ def local_placeholder_url(title: str) -> str:
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 720">'
         '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-        '<stop offset="0" stop-color="#b4efe2"/><stop offset="1" stop-color="#9cceff"/>'
+        '<stop offset="0" stop-color="#171c2b"/><stop offset="1" stop-color="#0e121d"/>'
         '</linearGradient></defs><rect width="480" height="720" fill="url(#g)"/>'
-        '<circle cx="120" cy="128" r="86" fill="rgba(255,255,255,.42)"/>'
-        f'<text x="240" y="390" text-anchor="middle" font-family="sans-serif" font-size="132" font-weight="800" fill="#35685d">{initial}</text>'
+        '<circle cx="120" cy="140" r="140" fill="rgba(244,63,94,.22)"/>'
+        '<circle cx="380" cy="580" r="160" fill="rgba(99,102,241,.22)"/>'
+        f'<text x="240" y="395" text-anchor="middle" font-family="sans-serif" font-size="136" font-weight="800" fill="#f3f5fa">{initial}</text>'
         '</svg>'
     )
-    return "data:image/svg+xml," + quote(svg, safe="/:;,+='#%")
+    return "data:image/svg+xml," + quote(svg, safe="/:;,+='")
 
 
 def render_card(anime: dict[str, Any]) -> str:
@@ -48,6 +49,7 @@ def render_card(anime: dict[str, Any]) -> str:
     release_info = html.escape(anime["release_info"])
     poster_path = str(anime.get("poster_path", "") or "")
     still_path = str(anime.get("still_path", "") or "")
+    mode = "local" if anime.get("playback_mode") == "local" else "online"
     detail_url = f"/anime/{quote(anime['slug'])}"
     search_text = " ".join([anime["title"], anime["subtitle"], *anime["keywords"]]).lower()
     if poster_path:
@@ -56,17 +58,36 @@ def render_card(anime: dict[str, Any]) -> str:
         initial = html.escape(str(anime["title"]).strip()[:1] or "A")
         poster_markup = f'<div class="poster-card__image poster-card__image--local" aria-hidden="true"><span>{initial}</span></div>'
     glow_style = f"background-image: url('{asset_url(still_path)}');" if still_path else ""
-    badge = '<span class="poster-card__badge">本地</span>' if anime.get("playback_mode") == "local" else ""
+    badge = '<span class="poster-card__badge">本地</span>' if mode == "local" else ""
+    episode_count = (
+        len(anime.get("playlist_episodes", []))
+        if anime.get("resource_type") == "playlist"
+        else int(anime.get("episode_count") or 0)
+    )
+    ep_pill = (
+        f'<span class="poster-card__ep-pill">{episode_count} 集</span>'
+        if episode_count > 0
+        else ""
+    )
+    badges_markup = (
+        f'<div class="poster-card__badges">{badge}{ep_pill}</div>'
+        if (badge or ep_pill)
+        else ""
+    )
+    subtitle_markup = f'<p class="poster-card__subtitle">{subtitle}</p>' if subtitle else ""
+    release_markup = f'<p class="poster-card__release">{release_info}</p>' if release_info else ""
     return f"""
-    <article class="poster-card" data-search="{html.escape(search_text)}">
+    <article class="poster-card" data-search="{html.escape(search_text)}" data-mode="{mode}">
       <a class="poster-card__link" href="{detail_url}" aria-label="查看 {title} 详情">
-        <div class="poster-card__glow" style="{glow_style}"></div>
-        {poster_markup}
+        <div class="poster-card__media">
+          <div class="poster-card__glow" style="{glow_style}"></div>
+          {poster_markup}
+          {badges_markup}
+        </div>
         <div class="poster-card__meta">
-          <p class="poster-card__release">{release_info}</p>
+          {release_markup}
           <h2>{title}</h2>
-          <p class="poster-card__subtitle">{subtitle}</p>
-          {badge}
+          {subtitle_markup}
         </div>
       </a>
     </article>

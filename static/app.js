@@ -231,7 +231,16 @@ document.querySelectorAll("[data-copy-subscription]").forEach((button) => {
     return;
   }
 
-  const originalLabel = button.textContent;
+  const labelNode = button.querySelector("[data-copy-label]");
+  const getLabel = () => (labelNode ? labelNode.textContent : button.textContent);
+  const setLabel = (text) => {
+    if (labelNode) {
+      labelNode.textContent = text;
+    } else {
+      button.textContent = text;
+    }
+  };
+  const originalLabel = getLabel();
   let resetTimer;
 
   const copyText = async (value) => {
@@ -263,18 +272,38 @@ document.querySelectorAll("[data-copy-subscription]").forEach((button) => {
     window.clearTimeout(resetTimer);
     try {
       await copyText(value);
-      button.textContent = "已复制 Animeko 订阅";
+      button.classList.add("is-copied");
+      setLabel("已复制 Animeko 订阅");
       resetTimer = window.setTimeout(() => {
-        button.textContent = originalLabel;
+        button.classList.remove("is-copied");
+        setLabel(originalLabel);
       }, 1800);
     } catch {
-      button.textContent = "复制失败，请手动复制";
+      button.classList.remove("is-copied");
+      setLabel("复制失败，请手动复制");
       resetTimer = window.setTimeout(() => {
-        button.textContent = originalLabel;
+        setLabel(originalLabel);
       }, 2400);
     }
   });
 });
+
+const backupDetails = document.querySelector(".backup-panel");
+if (backupDetails instanceof HTMLDetailsElement) {
+  document.addEventListener("click", (event) => {
+    if (!backupDetails.open) {
+      return;
+    }
+    if (event.target instanceof Node && !backupDetails.contains(event.target)) {
+      backupDetails.open = false;
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && backupDetails.open) {
+      backupDetails.open = false;
+    }
+  });
+}
 
 document.querySelectorAll("[data-delete-form]").forEach((form) => {
   if (!(form instanceof HTMLFormElement)) {
@@ -290,13 +319,19 @@ document.querySelectorAll("[data-delete-form]").forEach((form) => {
 
 if (searchInput && posterGrid && visibleCount && emptyState) {
   const cards = Array.from(posterGrid.querySelectorAll(".poster-card"));
+  const filterPills = Array.from(document.querySelectorAll("[data-mode-filter]"));
+  const clearSearchBtn = document.querySelector("[data-search-clear]");
+  let activeMode = "all";
 
   const updateFilter = () => {
     const keyword = searchInput.value.trim().toLowerCase();
     let visible = 0;
 
     cards.forEach((card) => {
-      const matched = card.dataset.search?.includes(keyword) ?? false;
+      const matchesKeyword = card.dataset.search?.includes(keyword) ?? false;
+      const cardMode = card.dataset.mode || "online";
+      const matchesMode = activeMode === "all" || cardMode === activeMode;
+      const matched = matchesKeyword && matchesMode;
       card.hidden = !matched;
       if (matched) {
         visible += 1;
@@ -305,7 +340,47 @@ if (searchInput && posterGrid && visibleCount && emptyState) {
 
     visibleCount.textContent = String(visible);
     emptyState.hidden = visible !== 0;
+    if (clearSearchBtn instanceof HTMLButtonElement) {
+      clearSearchBtn.hidden = keyword.length === 0;
+    }
   };
+
+  filterPills.forEach((pill) => {
+    if (!(pill instanceof HTMLButtonElement)) {
+      return;
+    }
+    pill.addEventListener("click", () => {
+      activeMode = pill.dataset.modeFilter || "all";
+      filterPills.forEach((btn) => {
+        btn.classList.toggle("is-active", btn === pill);
+      });
+      updateFilter();
+    });
+  });
+
+  if (clearSearchBtn instanceof HTMLButtonElement) {
+    clearSearchBtn.addEventListener("click", () => {
+      searchInput.value = "";
+      updateFilter();
+      searchInput.focus();
+    });
+  }
+
+  document.addEventListener("keydown", (event) => {
+    const target = event.target;
+    const isTyping =
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement;
+    if (event.key === "/" && !isTyping) {
+      event.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    } else if (event.key === "Escape" && target === searchInput && searchInput.value) {
+      searchInput.value = "";
+      updateFilter();
+    }
+  });
 
   searchInput.addEventListener("input", updateFilter);
   updateFilter();
