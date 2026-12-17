@@ -611,8 +611,27 @@ button {
   display: flex;
   align-items: center;
   gap: 12px;
-  flex: 1 1 320px;
+  flex: 1 1 560px;
   justify-content: flex-end;
+}
+
+.catalog-files {
+  display: flex;
+  gap: 8px;
+}
+
+.catalog-files .btn {
+  min-height: 42px;
+}
+
+.catalog-files .btn:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+.catalog-file-message {
+  margin-bottom: 20px;
+  overflow-wrap: anywhere;
 }
 
 .search-box {
@@ -620,6 +639,7 @@ button {
   display: flex;
   align-items: center;
   flex: 1 1 280px;
+  min-width: 0;
   max-width: 420px;
 }
 
@@ -2335,6 +2355,14 @@ button {
     justify-content: flex-start;
   }
 
+  .catalog-toolbar__controls {
+    flex-basis: 100%;
+  }
+
+  .search-box {
+    max-width: none;
+  }
+
   .detail-hero {
     grid-template-columns: 220px minmax(0, 1fr);
     gap: 24px;
@@ -2387,11 +2415,19 @@ button {
 
   .catalog-toolbar__controls {
     justify-content: space-between;
-    flex-basis: 100%;
+    flex-wrap: wrap;
   }
 
   .search-box {
-    max-width: none;
+    flex-basis: 0;
+  }
+
+  .catalog-files {
+    flex-basis: 100%;
+  }
+
+  .catalog-files .btn {
+    flex: 1;
   }
 
   .search-box input {

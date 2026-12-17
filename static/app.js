@@ -10,6 +10,11 @@ const backupStateNodes = document.querySelectorAll("[data-backup-state]");
 const backupTest = document.querySelector("[data-backup-test]");
 const backupUpload = document.querySelector("[data-backup-upload]");
 const backupRefresh = document.querySelector("[data-backup-refresh]");
+const catalogExport = document.querySelector("[data-catalog-export]");
+const catalogImport = document.querySelector("[data-catalog-import]");
+const catalogFile = document.querySelector("[data-catalog-file]");
+const catalogMessage = document.querySelector("[data-catalog-message]");
+const RELOAD_DELAY_MS = 1500;
 
 /* 备份逻辑放在 backup-client.js。正常情况下 index.html 已经用 defer 先加载它；
  * 这里再兜底一次，避免页面 HTML 是旧版本（没有 script 标签）时整个面板失去响应。 */
@@ -24,29 +29,90 @@ const loadBackupClient = () =>
         document.head.appendChild(script);
       });
 
-if (backupServerUrl instanceof HTMLInputElement && backupServerToken instanceof HTMLInputElement) {
+if (catalogExport || backupServerUrl) {
   void loadBackupClient().then((backupApi) => {
     if (!backupApi) {
       setBackupMessageForMissingClient();
       return;
     }
-    setUpBackupPanel(backupApi);
+    if (catalogExport && catalogImport && catalogFile && catalogMessage) {
+      setUpCatalogFiles(backupApi);
+    }
+    if (backupServerUrl instanceof HTMLInputElement && backupServerToken instanceof HTMLInputElement) {
+      setUpBackupPanel(backupApi);
+    }
   });
 }
 
 const setBackupMessageForMissingClient = () => {
-  if (backupMessage instanceof HTMLElement) {
-    backupMessage.textContent =
-      "备份脚本 /static/backup-client.js 加载失败，请刷新页面；如果仍然失败，请重启 python3 app.py。";
-    backupMessage.dataset.state = "error";
+  for (const message of [backupMessage, catalogMessage]) {
+    if (message) {
+      message.hidden = false;
+      message.textContent = "备份脚本加载失败，请刷新页面重试。";
+      message.dataset.state = "error";
+    }
   }
+  setTransferBusy(true);
 };
+
+function setTransferBusy(busy) {
+  for (const button of [catalogExport, catalogImport, backupTest, backupUpload, backupRefresh]) {
+    if (button) button.disabled = busy;
+  }
+}
+
+function setUpCatalogFiles(backupApi) {
+  let hideTimer;
+  const showMessage = (text, state) => {
+    window.clearTimeout(hideTimer);
+    catalogMessage.textContent = text;
+    catalogMessage.dataset.state = state;
+    catalogMessage.hidden = false;
+  };
+
+  catalogExport.addEventListener("click", async () => {
+    setTransferBusy(true);
+    showMessage("正在导出番剧资料…", "pending");
+    try {
+      const { text, animeCount } = await backupApi.loadLocalBackup();
+      const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+      const link = document.createElement("a");
+      const date = backupApi.formatExportedAt(Date.now() / 1000).slice(0, 10);
+      link.download = `anime-vault-${date}.json`;
+      link.href = URL.createObjectURL(blob);
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      showMessage(`已导出 ${animeCount} 部番剧的资料。`, "success");
+      hideTimer = window.setTimeout(() => { catalogMessage.hidden = true; }, 4000);
+    } catch (error) {
+      showMessage(error.message || "导出失败，请重试。", "error");
+    } finally {
+      setTransferBusy(false);
+    }
+  });
+
+  catalogImport.addEventListener("click", () => catalogFile.click());
+  catalogFile.addEventListener("change", async () => {
+    const file = catalogFile.files[0];
+    if (!file) return;
+    catalogFile.value = "";
+    setTransferBusy(true);
+    showMessage("正在导入番剧资料…", "pending");
+    try {
+      const count = await backupApi.importCatalogFile(await file.text());
+      showMessage(`已导入 ${count} 部番剧的资料，正在刷新馆藏…`, "success");
+      window.setTimeout(() => window.location.reload(), RELOAD_DELAY_MS);
+    } catch (error) {
+      showMessage(error.message || "导入失败，请检查文件后重试。", "error");
+      setTransferBusy(false);
+    }
+  });
+}
 
 function setUpBackupPanel(backupApi) {
   const BACKUP_URL_KEY = "anime-vault-backup-url";
   const BACKUP_TOKEN_KEY = "anime-vault-backup-token";
   const SAVE_DEBOUNCE_MS = 400;
-  const RELOAD_DELAY_MS = 1500;
 
   const backupButtons = [backupTest, backupUpload, backupRefresh].filter(
     (button) => button instanceof HTMLButtonElement
@@ -102,8 +168,8 @@ function setUpBackupPanel(backupApi) {
   };
 
   const setBackupBusy = (activeButton, busyLabel) => {
+    setTransferBusy(Boolean(activeButton));
     backupButtons.forEach((button) => {
-      button.disabled = Boolean(activeButton);
       button.textContent = button === activeButton ? busyLabel : button.dataset.label;
     });
   };
@@ -185,7 +251,7 @@ function setUpBackupPanel(backupApi) {
     saveBackupConfig();
     setBackupBusy(backupUpload, "上传中…");
     setBackupState("checking");
-    setBackupMessage("正在读取本地数据并上传到备份服务器…", "pending");
+    setBackupMessage("正在将番剧资料上传到备份服务器…", "pending");
     try {
       const result = await backupApi.uploadBackup(readBackupConfig());
       setBackupState("ok");
@@ -201,7 +267,7 @@ function setUpBackupPanel(backupApi) {
     saveBackupConfig();
     setBackupBusy(backupRefresh, "刷新中…");
     setBackupState("checking");
-    setBackupMessage("正在从备份服务器下载数据并覆盖本地馆藏…", "pending");
+    setBackupMessage("正在从备份服务器下载并导入数据…", "pending");
     let reloading = false;
     try {
       const result = await backupApi.refreshFromBackup(readBackupConfig());

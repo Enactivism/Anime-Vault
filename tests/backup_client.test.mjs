@@ -18,12 +18,9 @@ const backup = require(path.join(here, "..", "static", "backup-client.js"));
 const HEALTH_OK = { ok: true, service: "anime-vault-backup" };
 const BACKUP_PAYLOAD = {
   format: "anime-vault-backup",
-  version: 1,
+  version: 2,
   exported_at: 1757850000,
-  anime: [{ slug: "a", title: "A" }, { slug: "b", title: "B" }],
-  episode_progress: [],
-  playback_activity: [],
-  media_library_paths: [],
+  anime: { metadata: [{ slug: "a", title: "A" }, { slug: "b", title: "B" }] },
 };
 
 function jsonResponse(status, payload) {
@@ -263,13 +260,50 @@ test("checkConnection 识别出可访问但不是备份服务的地址", async (
   assert.match(result.message, /不是 Anime Vault 备份数据/);
 });
 
+test("导出和导入本地资料只访问本机接口", async () => {
+  const fetchImpl = fetchStub({
+    "/api/backup/export": jsonResponse(200, BACKUP_PAYLOAD),
+    "/api/backup/import": jsonResponse(200, { ok: true, anime_count: 2 }),
+  });
+  const { text, animeCount } = await backup.loadLocalBackup(fetchImpl);
+  assert.equal(animeCount, 2);
+  assert.deepEqual(JSON.parse(text), BACKUP_PAYLOAD);
+  assert.equal(await backup.importCatalogFile(text, fetchImpl), 2);
+  assert.deepEqual(fetchImpl.calls.map(({ url }) => url), ["/api/backup/export", "/api/backup/import"]);
+  const { options } = fetchImpl.calls[1];
+  assert.equal(options.method, "POST");
+  assert.deepEqual(options.headers, { "Content-Type": "application/json" });
+  assert.equal(options.body, text);
+});
+
+test("本地资料导入在提交前拒绝损坏的文件、旧版完整备份和未知格式", async () => {
+  const fetchImpl = fetchStub({});
+  await assert.rejects(backup.importCatalogFile("{", fetchImpl), /无法解析 JSON/);
+  for (const payload of [
+    { ...BACKUP_PAYLOAD, version: 1, anime: [] },
+    { ...BACKUP_PAYLOAD, format: "other" },
+    { ...BACKUP_PAYLOAD, anime: {} },
+  ]) {
+    await assert.rejects(backup.importCatalogFile(JSON.stringify(payload), fetchImpl), /导出资料/);
+  }
+  assert.equal(fetchImpl.calls.length, 0);
+});
+
+test("本地资料导入显示后端校验错误，并识别会话过期后的解锁页", async () => {
+  const text = JSON.stringify(BACKUP_PAYLOAD);
+  const invalid = fetchStub({ "/api/backup/import": jsonResponse(400, { error: "番剧标识重复" }) });
+  await assert.rejects(backup.importCatalogFile(text, invalid), /番剧标识重复/);
+  const locked = fetchStub({ "/api/backup/import": jsonResponse(200, "<html>解锁</html>") });
+  await assert.rejects(backup.importCatalogFile(text, locked), /解锁/);
+});
+
 test("uploadBackup 上传本地导出并返回统计信息", async () => {
   const fetchImpl = fetchStub({
     "/api/backup/export": jsonResponse(200, BACKUP_PAYLOAD),
     [`${BASE}/api/backup`]: (options) => {
       assert.equal(options.method, "PUT");
       assert.equal(options.headers["Content-Type"], "application/json");
-      assert.equal(JSON.parse(options.body).format, "anime-vault-backup");
+      assert.deepEqual(JSON.parse(options.body), BACKUP_PAYLOAD);
       return jsonResponse(200, { ok: true, updated_at: 1757850000 });
     },
   });
@@ -277,6 +311,19 @@ test("uploadBackup 上传本地导出并返回统计信息", async () => {
 
   assert.equal(result.animeCount, 2);
   assert.match(result.message, /备份已上传：2 部番剧/);
+});
+
+test("uploadBackup 拒绝将旧版完整备份上传到服务器", async () => {
+  const legacyBackup = { ...BACKUP_PAYLOAD, version: 1, anime: BACKUP_PAYLOAD.anime.metadata, episode_progress: [] };
+  const fetchImpl = fetchStub({
+    "/api/backup/export": jsonResponse(200, legacyBackup),
+  });
+
+  await assert.rejects(
+    () => backup.uploadBackup({ url: BASE, token: "secret", fetchImpl }),
+    /本地服务未返回番剧资料备份/
+  );
+  assert.deepEqual(fetchImpl.calls.map(({ url }) => url), ["/api/backup/export"]);
 });
 
 test("uploadBackup 在上传被拒绝时抛出带原因的异常", async () => {

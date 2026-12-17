@@ -15,7 +15,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from anime_vault.repository import ensure_database, load_catalog
+from anime_vault.repository import (
+    ensure_database,
+    get_anime,
+    load_catalog,
+    load_episode_progress,
+    load_media_library_paths,
+    load_playback_activity,
+)
 from anime_vault.server import create_server
 
 
@@ -55,6 +62,15 @@ class BackupPanelTests(unittest.TestCase):
         connection.close()
         return result
 
+    def import_backup(self, payload: dict) -> tuple[int, dict]:
+        status, _, body = self.request(
+            "POST",
+            "/api/backup/import",
+            body=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        return status, json.loads(body)
+
     def test_home_page_renders_connection_state_and_test_button(self) -> None:
         status, _, body = self.request("GET", "/")
         page = body.decode("utf-8")
@@ -93,48 +109,130 @@ class BackupPanelTests(unittest.TestCase):
             "backup-client.js 必须在 app.js 之前加载",
         )
 
-    def test_export_and_import_round_trip_through_http(self) -> None:
-        payload = {
+    def test_home_page_has_local_catalog_file_controls(self) -> None:
+        status, _, body = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        self.assertIn("data-catalog-export", page)
+        self.assertIn("data-catalog-import", page)
+        self.assertIn('type="file" data-catalog-file accept=".json,application/json"', page)
+        self.assertIn("data-catalog-message", page)
+
+    def test_export_contains_only_catalog_metadata(self) -> None:
+        metadata = {
+            "slug": "cloud-a",
+            "title": "云端番剧 A",
+            "subtitle": "副标题",
+            "release_info": "2026",
+            "studio": "制作公司",
+            "synopsis": "番剧简介",
+            "cast": ["配音演员"],
+            "keywords": ["关键词"],
+            "poster_path": "poster/a.jpg",
+            "still_path": "Stills/a.jpg",
+            "sources": [{"label": "资料来源", "url": "https://example.com/info"}],
+        }
+        status, result = self.import_backup({
             "format": "anime-vault-backup",
             "version": 1,
-            "exported_at": 1757850000,
-            "anime": [
-                {"slug": "cloud-a", "title": "云端番剧 A", "episode_count": 12},
-                {"slug": "cloud-b", "title": "云端番剧 B"},
-            ],
-            "episode_progress": [
-                {"slug": "cloud-a", "episode_number": 3, "position_seconds": 120.0}
-            ],
+            "anime": [{
+                **metadata,
+                "playback_url": "https://example.com/watch",
+                "episode_count": 12,
+                "resource_type": "playlist",
+                "playlist_episodes": [{"url": "https://example.com/episode-1.m3u8"}],
+            }],
+            "episode_progress": [{"slug": "cloud-a", "episode_number": 3, "position_seconds": 120.0}],
             "playback_activity": [{"slug": "cloud-a", "qualified_played_at": 1757840000}],
             "media_library_paths": ["/media/anime"],
-        }
-        status, _, body = self.request(
-            "POST",
-            "/api/backup/import",
-            body=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body.decode("utf-8")), {"ok": True, "anime_count": 2})
+        })
+        self.assertEqual((status, result), (200, {"ok": True, "anime_count": 1}))
 
         status, _, body = self.request("GET", "/api/backup/export")
-        exported = json.loads(body.decode("utf-8"))
+        exported = json.loads(body)
 
         self.assertEqual(status, 200)
+        self.assertEqual(set(exported), {"format", "version", "exported_at", "anime"})
         self.assertEqual(exported["format"], "anime-vault-backup")
-        self.assertEqual(
-            sorted(anime["slug"] for anime in exported["anime"]), ["cloud-a", "cloud-b"]
-        )
-        self.assertEqual(
-            [(item["slug"], item["episode_number"]) for item in exported["episode_progress"]],
-            [("cloud-a", 3)],
-        )
-        self.assertEqual(exported["media_library_paths"], ["/media/anime"])
-        self.assertNotIn("password_hash", json.dumps(exported))
+        self.assertEqual(exported["version"], 2)
+        self.assertEqual(exported["anime"], {"metadata": [metadata]})
 
-    def test_import_replaces_catalog_and_reports_count(self) -> None:
+        self.assertEqual(self.import_backup(exported), (200, {"ok": True, "anime_count": 1}))
+        self.assertEqual(get_anime("cloud-a")["episode_count"], 12)
+        self.assertEqual(get_anime("cloud-a")["sources"], metadata["sources"])
+
+    def test_invalid_catalog_file_is_rejected_before_any_records_are_saved(self) -> None:
+        for invalid in ({"cast": [None]}, {"keywords": 42}, {"sources": [{"label": "官网"}]}):
+            with self.subTest(invalid=invalid):
+                status, result = self.import_backup({
+                    "format": "anime-vault-backup",
+                    "version": 2,
+                    "anime": {"metadata": [
+                        {"slug": "a", "title": "番剧 A"},
+                        {"slug": "b", "title": "番剧 B", **invalid},
+                    ]},
+                })
+                self.assertEqual(status, 400)
+                self.assertIn("第 2 条", result["error"])
+                self.assertEqual(load_catalog(), [])
+
+    def test_catalog_backup_updates_metadata_without_overwriting_local_playback(self) -> None:
+        playback = {
+            "playback_url": "https://example.com/watch",
+            "local_media_dir": "/media/anime/a",
+            "episode_count": 12,
+            "resource_type": "playlist",
+            "playlist_episodes": [{"url": "https://example.com/episode-1.m3u8"}],
+            "last_played_episode": 3,
+        }
+        status, _ = self.import_backup({
+            "format": "anime-vault-backup",
+            "version": 1,
+            "anime": [
+                {"slug": "a", "title": "本地番剧 A", **playback},
+                {"slug": "local-only", "title": "本地番剧"},
+            ],
+            "episode_progress": [{"slug": "a", "episode_number": 3, "position_seconds": 120.0}],
+            "playback_activity": [{"slug": "a", "qualified_played_at": 1757840000}],
+            "media_library_paths": ["/media/anime"],
+        })
+        self.assertEqual(status, 200)
+        progress = load_episode_progress("a")
+        activity = load_playback_activity()
+        self.assertEqual(progress[3]["position_seconds"], 120.0)
+        self.assertEqual(activity, {"a": 1757840000})
+
         payload = {
+            "format": "anime-vault-backup",
+            "version": 2,
+            "anime": {"metadata": [
+                {"slug": "a", "title": "云端番剧 A", "synopsis": "新简介", "episode_count": 99},
+                {"slug": "cloud-only", "title": "云端新番", "playback_url": "https://example.com/watch"},
+            ]},
+            "media_library_paths": ["/cloud"],
+        }
+        for _ in range(2):
+            self.assertEqual(self.import_backup(payload), (200, {"ok": True, "anime_count": 2}))
+
+        restored = get_anime("a")
+        self.assertEqual(restored["title"], "云端番剧 A")
+        self.assertEqual(restored["synopsis"], "新简介")
+        self.assertEqual({key: restored[key] for key in playback}, playback)
+        self.assertIsNotNone(get_anime("local-only"))
+        self.assertEqual(get_anime("cloud-only")["playback_url"], "")
+        self.assertEqual(load_episode_progress("a"), progress)
+        self.assertEqual(load_playback_activity(), activity)
+        self.assertEqual(load_media_library_paths(), ["/media/anime"])
+
+    def test_legacy_import_replaces_catalog_and_reports_count(self) -> None:
+        status, _ = self.import_backup({
+            "format": "anime-vault-backup",
+            "version": 2,
+            "anime": {"metadata": [{"slug": "local-a", "title": "本地番剧 A"}]},
+        })
+        self.assertEqual(status, 200)
+
+        status, result = self.import_backup({
             "format": "anime-vault-backup",
             "version": 1,
             "exported_at": 1757850000,
@@ -142,14 +240,7 @@ class BackupPanelTests(unittest.TestCase):
             "episode_progress": [],
             "playback_activity": [],
             "media_library_paths": [],
-        }
-        status, _, body = self.request(
-            "POST",
-            "/api/backup/import",
-            body=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        result = json.loads(body.decode("utf-8"))
+        })
 
         self.assertEqual(status, 200)
         self.assertEqual(result, {"ok": True, "anime_count": 1})

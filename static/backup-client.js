@@ -24,6 +24,7 @@
 
   const BACKUP_PATH = "/api/backup";
   const HEALTH_PATH = "/health";
+  const CATALOG_BACKUP_VERSION = 2;
   const DEFAULT_TEST_TIMEOUT_MS = 12000;
   const DEFAULT_TRANSFER_TIMEOUT_MS = 120000;
   const HEALTH_TIMEOUT_MS = 5000;
@@ -399,7 +400,8 @@
           { endpoints, detail: truncate(probe.text) }
         );
       }
-      const animeCount = Array.isArray(payload.anime) ? payload.anime.length : 0;
+      const anime = payload.version === CATALOG_BACKUP_VERSION ? payload.anime?.metadata : payload.anime;
+      const animeCount = Array.isArray(anime) ? anime.length : 0;
       const exportedAt = Number(payload.exported_at);
       const when = formatExportedAt(exportedAt);
       return buildResult(
@@ -437,8 +439,13 @@
     });
   }
 
-  /** 上传前读取本地数据，用于统计和提示。 */
-  async function loadLocalBackup(fetchImpl) {
+  function isCatalogBackup(payload) {
+    return payload?.format === "anime-vault-backup" &&
+      payload.version === CATALOG_BACKUP_VERSION && Array.isArray(payload.anime?.metadata);
+  }
+
+  /** 本地下载和云端上传共用同一份资料。 */
+  async function loadLocalBackup(fetchImpl = fetch) {
     let result;
     try {
       result = await requestJson("/api/backup/export", {
@@ -461,7 +468,26 @@
       failure.reason = "local";
       throw failure;
     }
-    return { text: result.text, payload: result.payload };
+    if (!isCatalogBackup(result.payload)) {
+      const failure = new Error("本地服务未返回番剧资料备份，请确认 Anime Vault 已更新后重试。");
+      failure.reason = "local";
+      throw failure;
+    }
+    return { text: result.text, animeCount: result.payload.anime.metadata.length };
+  }
+
+  /** 文件导入仅接收资料备份，避免触发旧版备份的覆盖式恢复。 */
+  async function importCatalogFile(text, fetchImpl = fetch) {
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new Error("无法解析 JSON，请检查文件内容。");
+    }
+    if (!isCatalogBackup(payload)) {
+      throw new Error("请选择通过首页“导出资料”下载的番剧资料 JSON 文件。");
+    }
+    return writeLocalBackup(text, fetchImpl);
   }
 
   /** 上传本地数据到备份服务器，返回统计信息。 */
@@ -482,15 +508,14 @@
       throw failure;
     }
 
-    const local = await loadLocalBackup(fetchImpl);
-    const animeCount = local.payload && Array.isArray(local.payload.anime) ? local.payload.anime.length : 0;
+    const { text, animeCount } = await loadLocalBackup(fetchImpl);
 
     let remote;
     try {
       remote = await requestJson(endpoints.backupUrl, {
         method: "PUT",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: local.text,
+        body: text,
         timeoutMs: Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs) : DEFAULT_TRANSFER_TIMEOUT_MS,
         fetchImpl,
       });
@@ -519,7 +544,7 @@
     return {
       animeCount,
       updatedAt,
-      message: `备份已上传：${animeCount} 部番剧${updatedAt ? `，云端时间 ${updatedAt}` : ""}。`,
+      message: `备份已上传：${animeCount} 部番剧的资料${updatedAt ? `，云端时间 ${updatedAt}` : ""}。`,
     };
   }
 
@@ -585,12 +610,22 @@
       throw failure;
     }
 
+    const animeCount = await writeLocalBackup(remote.text, fetchImpl);
+    const when = formatExportedAt(remote.payload.exported_at);
+    return {
+      animeCount,
+      exportedAt: remote.payload.exported_at,
+      message: `已用云端数据刷新本地馆藏：${animeCount} 部番剧${when ? `，备份时间 ${when}` : ""}。`,
+    };
+  }
+
+  async function writeLocalBackup(text, fetchImpl) {
     let local;
     try {
       local = await requestJson("/api/backup/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: remote.text,
+        body: text,
         timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS,
         fetchImpl,
       });
@@ -604,22 +639,15 @@
       throw failure;
     }
 
-    if (!local.ok) {
+    if (!local.ok || local.payload?.ok !== true || !Number.isInteger(local.payload.anime_count)) {
       const failure = new Error(
-        collapseWhitespace(local.payload && local.payload.error) || "写入本地数据失败，备份格式可能不兼容。"
+        collapseWhitespace(local.payload?.error) || "导入失败，请刷新页面并确认已解锁。"
       );
       failure.reason = "local";
       throw failure;
     }
 
-    const count = Number(local.payload && local.payload.anime_count);
-    const animeCount = Number.isInteger(count) ? count : null;
-    const when = formatExportedAt(remote.payload.exported_at);
-    return {
-      animeCount,
-      exportedAt: remote.payload.exported_at,
-      message: `已用云端数据刷新本地馆藏：${animeCount === null ? "导入完成" : `${animeCount} 部番剧`}${when ? `，备份时间 ${when}` : ""}。`,
-    };
+    return local.payload.anime_count;
   }
 
   return {
@@ -635,6 +663,8 @@
     formatExportedAt,
     describeHttpError,
     checkConnection,
+    loadLocalBackup,
+    importCatalogFile,
     uploadBackup,
     refreshFromBackup,
   };

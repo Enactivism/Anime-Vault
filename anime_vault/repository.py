@@ -13,6 +13,7 @@ from .seed import CATALOG_SEED
 
 
 PASSWORD_HASH_ITERATIONS = 600_000
+CATALOG_BACKUP_VERSION = 2
 
 
 def ensure_database() -> None:
@@ -629,59 +630,80 @@ def save_episode_progress(
 
 
 def export_user_data() -> dict[str, Any]:
-    """Build a portable backup payload without including the access password."""
+    """Export only the catalog metadata for cloud backup."""
     with sqlite3.connect(DB_PATH) as connection:
         connection.row_factory = sqlite3.Row
-        progress_rows = connection.execute(
+        rows = connection.execute(
             """
-            SELECT slug, episode_number, position_seconds, duration_seconds,
-                   completed, updated_at
-            FROM episode_playback_progress
-            ORDER BY slug, episode_number
+            SELECT slug, title, subtitle, release_info, studio, synopsis,
+                   cast_json, keywords_json, poster_path, still_path, sources_json
+            FROM anime
+            ORDER BY title COLLATE NOCASE
             """
         ).fetchall()
-        activity_rows = connection.execute(
-            "SELECT slug, qualified_played_at FROM anime_playback_activity"
-        ).fetchall()
-        media_rows = connection.execute(
-            "SELECT path FROM media_library_directory ORDER BY position, path"
-        ).fetchall()
+
+    catalog = []
+    for row in rows:
+        record = dict(row)
+        record["cast"] = json.loads(record.pop("cast_json"))
+        record["keywords"] = json.loads(record.pop("keywords_json"))
+        record["sources"] = json.loads(record.pop("sources_json"))
+        catalog.append(record)
 
     return {
         "format": "anime-vault-backup",
-        "version": 1,
+        "version": CATALOG_BACKUP_VERSION,
         "exported_at": time.time(),
-        "anime": load_catalog(),
-        "episode_progress": [dict(row) for row in progress_rows],
-        "playback_activity": [dict(row) for row in activity_rows],
-        "media_library_paths": [str(row[0]) for row in media_rows],
+        # Older importers ignore the version and reject a non-list anime value.
+        "anime": {"metadata": catalog},
     }
 
 
+def _backup_text(record: dict[str, Any], key: str, default: str = "") -> str:
+    value = record.get(key, default)
+    return str(value) if value is not None else default
+
+
+def _validate_catalog_metadata(record: dict[str, Any], position: int) -> None:
+    for field in ("slug", "title", "subtitle", "release_info", "studio", "synopsis", "poster_path", "still_path"):
+        if not isinstance(record.get(field, ""), str):
+            raise ValueError(f"第 {position} 条番剧资料的 {field} 应为文本")
+    for field, label in (("cast", "演员"), ("keywords", "关键词")):
+        items = record.get(field, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise ValueError(f"第 {position} 条番剧资料的{label}格式无效")
+    sources = record.get("sources", [])
+    if not isinstance(sources, list) or not all(
+        isinstance(source, dict)
+        and isinstance(source.get("label"), str)
+        and isinstance(source.get("url"), str)
+        for source in sources
+    ):
+        raise ValueError(f"第 {position} 条番剧资料的资料来源格式无效")
+
+
 def import_user_data(payload: dict[str, Any]) -> int:
-    """Replace local user data with a validated backup payload."""
+    """Restore catalog metadata or import a legacy full backup."""
     if not isinstance(payload, dict) or payload.get("format") != "anime-vault-backup":
         raise ValueError("备份文件格式不正确")
-    anime_records = payload.get("anime", [])
-    progress_records = payload.get("episode_progress", [])
-    activity_records = payload.get("playback_activity", [])
-    media_paths = payload.get("media_library_paths", [])
-    if not isinstance(anime_records, list) or not isinstance(progress_records, list):
-        raise ValueError("备份文件缺少有效的番剧或播放数据")
-    if not isinstance(activity_records, list) or not isinstance(media_paths, list):
-        raise ValueError("备份文件缺少有效的播放活动或媒体库数据")
-
-    def text(record: dict[str, Any], key: str, default: str = "") -> str:
-        value = record.get(key, default)
-        return str(value) if value is not None else default
+    version = payload.get("version", 1)
+    if type(version) is not int or version not in (1, CATALOG_BACKUP_VERSION):
+        raise ValueError("不支持此备份版本")
+    anime_records = payload.get("anime")
+    if version == CATALOG_BACKUP_VERSION:
+        anime_records = anime_records.get("metadata") if isinstance(anime_records, dict) else None
+    if not isinstance(anime_records, list):
+        raise ValueError("备份文件缺少有效的番剧资料")
 
     normalized = []
     seen_slugs: set[str] = set()
-    for record in anime_records:
+    for position, record in enumerate(anime_records, start=1):
         if not isinstance(record, dict):
             raise ValueError("备份中的番剧记录无效")
-        slug = text(record, "slug").strip()
-        title = text(record, "title").strip()
+        if version == CATALOG_BACKUP_VERSION:
+            _validate_catalog_metadata(record, position)
+        slug = _backup_text(record, "slug").strip()
+        title = _backup_text(record, "title").strip()
         if not slug or not title or slug in seen_slugs:
             raise ValueError("备份中的番剧标识无效或重复")
         seen_slugs.add(slug)
@@ -689,82 +711,126 @@ def import_user_data(payload: dict[str, Any]) -> int:
             (
                 slug,
                 title,
-                text(record, "subtitle"),
-                text(record, "release_info"),
-                text(record, "studio"),
-                text(record, "synopsis"),
+                _backup_text(record, "subtitle"),
+                _backup_text(record, "release_info"),
+                _backup_text(record, "studio"),
+                _backup_text(record, "synopsis"),
                 json.dumps(record.get("cast", []), ensure_ascii=False),
                 json.dumps(record.get("keywords", []), ensure_ascii=False),
-                text(record, "poster_path"),
-                text(record, "still_path"),
+                _backup_text(record, "poster_path"),
+                _backup_text(record, "still_path"),
                 json.dumps(record.get("sources", []), ensure_ascii=False),
-                text(record, "playback_url"),
-                text(record, "playback_mode", "online"),
-                text(record, "local_media_dir"),
-                max(0, int(record.get("episode_count", 0) or 0)),
-                text(record, "episode_root_domain"),
-                text(record, "episode_route"),
-                text(record, "episode_query_prefix"),
-                int(record.get("episode_start_number", 1) or 1),
-                text(record, "episode_other"),
-                text(record, "resource_type", "link"),
-                text(record, "playlist_name"),
-                json.dumps(record.get("playlist_episodes", []), ensure_ascii=False),
-                max(0, int(record.get("playlist_episode_offset", 0) or 0)),
-                max(0, int(record.get("last_played_episode", 0) or 0)),
             )
         )
 
     with sqlite3.connect(DB_PATH) as connection:
-        connection.execute("BEGIN")
-        connection.execute("DELETE FROM episode_playback_progress")
-        connection.execute("DELETE FROM anime_playback_activity")
-        connection.execute("DELETE FROM anime")
-        connection.executemany(
-            """
-            INSERT INTO anime (
-                slug, title, subtitle, release_info, studio, synopsis,
-                cast_json, keywords_json, poster_path, still_path, sources_json,
-                playback_url, playback_mode, local_media_dir, episode_count,
-                episode_root_domain, episode_route, episode_query_prefix,
-                episode_start_number, episode_other, resource_type, playlist_name,
-                playlist_episodes_json, playlist_episode_offset, last_played_episode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            normalized,
-        )
-        connection.executemany(
-            """
-            INSERT INTO episode_playback_progress
-              (slug, episode_number, position_seconds, duration_seconds, completed, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    text(record, "slug"),
-                    int(record.get("episode_number", 0) or 0),
-                    max(0.0, float(record.get("position_seconds", 0) or 0)),
-                    max(0.0, float(record.get("duration_seconds", 0) or 0)),
-                    1 if record.get("completed") else 0,
-                    float(record.get("updated_at", time.time()) or time.time()),
-                )
-                for record in progress_records
-                if isinstance(record, dict) and int(record.get("episode_number", 0) or 0) > 0
-            ],
-        )
-        connection.executemany(
-            "INSERT INTO anime_playback_activity (slug, qualified_played_at) VALUES (?, ?)",
-            [
-                (text(record, "slug"), float(record.get("qualified_played_at", 0) or 0))
-                for record in activity_records
-                if isinstance(record, dict) and text(record, "slug") in seen_slugs
-            ],
-        )
-        connection.execute("DELETE FROM media_library_directory")
-        connection.executemany(
-            "INSERT INTO media_library_directory (path, position) VALUES (?, ?)",
-            [(str(path), position) for position, path in enumerate(media_paths) if str(path).strip()],
-        )
-        connection.commit()
+        if version == CATALOG_BACKUP_VERSION:
+            connection.executemany(
+                """
+                INSERT INTO anime (
+                    slug, title, subtitle, release_info, studio, synopsis,
+                    cast_json, keywords_json, poster_path, still_path, sources_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    title = excluded.title,
+                    subtitle = excluded.subtitle,
+                    release_info = excluded.release_info,
+                    studio = excluded.studio,
+                    synopsis = excluded.synopsis,
+                    cast_json = excluded.cast_json,
+                    keywords_json = excluded.keywords_json,
+                    poster_path = excluded.poster_path,
+                    still_path = excluded.still_path,
+                    sources_json = excluded.sources_json
+                """,
+                normalized,
+            )
+        else:
+            _restore_legacy_backup(connection, payload, normalized, seen_slugs)
     load_catalog.cache_clear()
     return len(normalized)
+
+
+def _restore_legacy_backup(
+    connection: sqlite3.Connection,
+    payload: dict[str, Any],
+    metadata_rows: list[tuple[Any, ...]],
+    seen_slugs: set[str],
+) -> None:
+    progress_records = payload.get("episode_progress", [])
+    activity_records = payload.get("playback_activity", [])
+    media_paths = payload.get("media_library_paths", [])
+    if not isinstance(progress_records, list):
+        raise ValueError("备份文件缺少有效的播放数据")
+    if not isinstance(activity_records, list) or not isinstance(media_paths, list):
+        raise ValueError("备份文件缺少有效的播放活动或媒体库数据")
+
+    normalized = [
+        (
+            *metadata,
+            _backup_text(record, "playback_url"),
+            _backup_text(record, "playback_mode", "online"),
+            _backup_text(record, "local_media_dir"),
+            max(0, int(record.get("episode_count", 0) or 0)),
+            _backup_text(record, "episode_root_domain"),
+            _backup_text(record, "episode_route"),
+            _backup_text(record, "episode_query_prefix"),
+            int(record.get("episode_start_number", 1) or 1),
+            _backup_text(record, "episode_other"),
+            _backup_text(record, "resource_type", "link"),
+            _backup_text(record, "playlist_name"),
+            json.dumps(record.get("playlist_episodes", []), ensure_ascii=False),
+            max(0, int(record.get("playlist_episode_offset", 0) or 0)),
+            max(0, int(record.get("last_played_episode", 0) or 0)),
+        )
+        for record, metadata in zip(payload["anime"], metadata_rows)
+    ]
+
+    connection.execute("DELETE FROM episode_playback_progress")
+    connection.execute("DELETE FROM anime_playback_activity")
+    connection.execute("DELETE FROM anime")
+    connection.executemany(
+        """
+        INSERT INTO anime (
+            slug, title, subtitle, release_info, studio, synopsis,
+            cast_json, keywords_json, poster_path, still_path, sources_json,
+            playback_url, playback_mode, local_media_dir, episode_count,
+            episode_root_domain, episode_route, episode_query_prefix,
+            episode_start_number, episode_other, resource_type, playlist_name,
+            playlist_episodes_json, playlist_episode_offset, last_played_episode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        normalized,
+    )
+    connection.executemany(
+        """
+        INSERT INTO episode_playback_progress
+          (slug, episode_number, position_seconds, duration_seconds, completed, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                _backup_text(record, "slug"),
+                int(record.get("episode_number", 0) or 0),
+                max(0.0, float(record.get("position_seconds", 0) or 0)),
+                max(0.0, float(record.get("duration_seconds", 0) or 0)),
+                1 if record.get("completed") else 0,
+                float(record.get("updated_at", time.time()) or time.time()),
+            )
+            for record in progress_records
+            if isinstance(record, dict) and int(record.get("episode_number", 0) or 0) > 0
+        ],
+    )
+    connection.executemany(
+        "INSERT INTO anime_playback_activity (slug, qualified_played_at) VALUES (?, ?)",
+        [
+            (_backup_text(record, "slug"), float(record.get("qualified_played_at", 0) or 0))
+            for record in activity_records
+            if isinstance(record, dict) and _backup_text(record, "slug") in seen_slugs
+        ],
+    )
+    connection.execute("DELETE FROM media_library_directory")
+    connection.executemany(
+        "INSERT INTO media_library_directory (path, position) VALUES (?, ?)",
+        [(str(path), position) for position, path in enumerate(media_paths) if str(path).strip()],
+    )
