@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Anime Vault</title>
   <meta name="description" content="番剧观看管理网页，提供海报墙与详情页浏览体验。">
-  <link rel="stylesheet" href="/static/styles.css?v=20261217-files">
-  <script defer src="/static/backup-client.js?v=20261217-files"></script>
-  <script defer src="/static/app.js?v=20261217-files"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261218-zip">
+  <script defer src="/static/backup-client.js?v=20261218-zip"></script>
+  <script defer src="/static/app.js?v=20261218-zip"></script>
 </head>
 <body class="catalog-page">
   <div class="page-shell">
@@ -84,21 +84,21 @@
                  Permission to use, copy, modify, and/or distribute this software for any purpose with or
                  without fee is hereby granted, provided that the above copyright notice and this permission
                  notice appear in all copies. -->
-            <button class="btn" type="button" data-catalog-export title="导出全部番剧资料到本地 JSON 文件">
+            <button class="btn" type="button" data-catalog-export title="导出全部番剧资料和图片到本地压缩包">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/>
                 <path d="M14 2v5a1 1 0 0 0 1 1h5M12 18v-6m-3 3 3 3 3-3"/>
               </svg>
               导出资料
             </button>
-            <button class="btn" type="button" data-catalog-import title="从本地 JSON 文件导入番剧资料">
+            <button class="btn" type="button" data-catalog-import title="从本地压缩包导入番剧资料和图片">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/>
                 <path d="M14 2v5a1 1 0 0 0 1 1h5M12 12v6m3-3-3-3-3 3"/>
               </svg>
               导入资料
             </button>
-            <input type="file" data-catalog-file accept=".json,application/json" aria-label="番剧资料 JSON 文件" hidden>
+            <input type="file" data-catalog-file accept=".zip,application/zip,application/x-zip-compressed" aria-label="番剧资料压缩包文件" hidden>
           </div>
         </div>
       </section>

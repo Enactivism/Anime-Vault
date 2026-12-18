@@ -72,17 +72,20 @@ function setUpCatalogFiles(backupApi) {
 
   catalogExport.addEventListener("click", async () => {
     setTransferBusy(true);
-    showMessage("正在导出番剧资料…", "pending");
+    showMessage("正在打包番剧资料与图片…", "pending");
     try {
-      const { text, animeCount } = await backupApi.loadLocalBackup();
-      const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+      const { blob, filename, animeCount, imageCount } = await backupApi.exportCatalogArchive();
       const link = document.createElement("a");
       const date = backupApi.formatExportedAt(Date.now() / 1000).slice(0, 10);
-      link.download = `anime-vault-${date}.json`;
+      link.download = filename || `anime-vault-${date}.zip`;
       link.href = URL.createObjectURL(blob);
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-      showMessage(`已导出 ${animeCount} 部番剧的资料。`, "success");
+      const summary =
+        animeCount !== null
+          ? `已导出 ${animeCount} 部番剧的资料${imageCount ? `（含 ${imageCount} 张图片）` : ""}。`
+          : "已导出番剧资料压缩包。";
+      showMessage(summary, "success");
       hideTimer = window.setTimeout(() => { catalogMessage.hidden = true; }, 4000);
     } catch (error) {
       showMessage(error.message || "导出失败，请重试。", "error");
@@ -97,13 +100,14 @@ function setUpCatalogFiles(backupApi) {
     if (!file) return;
     catalogFile.value = "";
     setTransferBusy(true);
-    showMessage("正在导入番剧资料…", "pending");
+    showMessage("正在导入番剧资料与图片…", "pending");
     try {
-      const count = await backupApi.importCatalogFile(await file.text());
-      showMessage(`已导入 ${count} 部番剧的资料，正在刷新馆藏…`, "success");
+      const { animeCount, imageCount } = await backupApi.importCatalogFile(file);
+      const summary = `已导入 ${animeCount} 部番剧的资料${imageCount ? `（含 ${imageCount} 张图片）` : ""}，正在刷新馆藏…`;
+      showMessage(summary, "success");
       window.setTimeout(() => window.location.reload(), RELOAD_DELAY_MS);
     } catch (error) {
-      showMessage(error.message || "导入失败，请检查文件后重试。", "error");
+      showMessage(error.message || "导入失败，请检查压缩包后重试。", "error");
       setTransferBusy(false);
     }
   });

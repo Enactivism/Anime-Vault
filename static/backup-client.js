@@ -221,11 +221,39 @@
     return `备份服务器返回了未预期的状态码（HTTP ${status}）。`;
   }
 
+  function isZipBytes(bytes) {
+    if (!bytes || bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+      return false;
+    }
+    return (
+      (bytes[2] === 0x03 && bytes[3] === 0x04) ||
+      (bytes[2] === 0x05 && bytes[3] === 0x06) ||
+      (bytes[2] === 0x07 && bytes[3] === 0x08)
+    );
+  }
+
+  function parseHeaderCount(headers, name) {
+    const raw = headers && typeof headers.get === "function" ? headers.get(name) : null;
+    if (!raw || !/^\d+$/.test(raw.trim())) {
+      return null;
+    }
+    return Number.parseInt(raw.trim(), 10);
+  }
+
+  function parseDispositionFilename(headers) {
+    const raw = headers && typeof headers.get === "function" ? headers.get("content-disposition") : null;
+    if (!raw) {
+      return null;
+    }
+    const match = /filename="([^"]+)"/i.exec(raw);
+    return match ? match[1] : null;
+  }
+
   /**
-   * 带超时的 JSON 请求。
+   * 带超时的原始 fetch 请求。
    * 失败时抛出带 reason 字段的错误：timeout / network。
    */
-  async function requestJson(url, options) {
+  async function fetchWithTimeout(url, options) {
     const settings = options || {};
     const fetchImpl = settings.fetchImpl;
     const timeoutMs = Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs) : 0;
@@ -240,9 +268,8 @@
       }, timeoutMs);
     }
 
-    let response;
     try {
-      response = await fetchImpl(url, {
+      return await fetchImpl(url, {
         method: settings.method || "GET",
         headers: settings.headers || {},
         body: settings.body,
@@ -260,6 +287,14 @@
         clearTimeout(timer);
       }
     }
+  }
+
+  /**
+   * 带超时的 JSON 请求。
+   * 失败时抛出带 reason 字段的错误：timeout / network。
+   */
+  async function requestJson(url, options) {
+    const response = await fetchWithTimeout(url, options);
 
     let text = "";
     try {
@@ -476,18 +511,120 @@
     return { text: result.text, animeCount: result.payload.anime.metadata.length };
   }
 
-  /** 文件导入仅接收资料备份，避免触发旧版备份的覆盖式恢复。 */
-  async function importCatalogFile(text, fetchImpl = fetch) {
-    let payload;
+  /** 导出全部番剧资料和图片为本地 ZIP 压缩包。 */
+  async function exportCatalogArchive(fetchImpl = fetch) {
+    let response;
     try {
-      payload = JSON.parse(text);
-    } catch {
-      throw new Error("无法解析 JSON，请检查文件内容。");
+      response = await fetchWithTimeout("/api/catalog/export", {
+        fetchImpl,
+        timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS,
+      });
+    } catch (error) {
+      const failure = new Error(
+        error.reason === "timeout"
+          ? "导出番剧资料超时，请确认 Anime Vault 服务正在运行。"
+          : "导出番剧资料失败，请确认 Anime Vault 服务正在运行。"
+      );
+      failure.reason = "local";
+      throw failure;
     }
-    if (!isCatalogBackup(payload)) {
-      throw new Error("请选择通过首页“导出资料”下载的番剧资料 JSON 文件。");
+
+    if (!response.ok) {
+      let errorText = "";
+      try {
+        const raw = await response.text();
+        const parsed = raw ? JSON.parse(raw) : null;
+        errorText = collapseWhitespace(parsed && parsed.error);
+      } catch {
+        errorText = "";
+      }
+      const failure = new Error(
+        errorText || "导出番剧资料失败，请确认 Anime Vault 服务正在运行。"
+      );
+      failure.reason = "local";
+      throw failure;
     }
-    return writeLocalBackup(text, fetchImpl);
+
+    const contentType = String(response.headers?.get?.("content-type") || "").toLowerCase();
+    if (contentType.includes("text/html")) {
+      const failure = new Error("导出失败，请刷新页面并确认已解锁。");
+      failure.reason = "local";
+      throw failure;
+    }
+
+    const buffer =
+      typeof response.arrayBuffer === "function"
+        ? await response.arrayBuffer()
+        : await (await response.blob()).arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (!isZipBytes(bytes)) {
+      const failure = new Error("导出失败，请刷新页面并确认已解锁。");
+      failure.reason = "local";
+      throw failure;
+    }
+
+    return {
+      blob: new Blob([bytes], { type: "application/zip" }),
+      filename: parseDispositionFilename(response.headers),
+      animeCount: parseHeaderCount(response.headers, "x-anime-count"),
+      imageCount: parseHeaderCount(response.headers, "x-image-count"),
+    };
+  }
+
+  /** 文件导入接收本地导出的 .zip 资料压缩包，并同步恢复图片文件。 */
+  async function importCatalogFile(file, fetchImpl = fetch) {
+    if (!file) {
+      throw new Error("请选择要导入的 .zip 压缩包文件。");
+    }
+    const size = typeof file.size === "number" ? file.size : file.byteLength;
+    if (!size) {
+      throw new Error("所选压缩包为空，请选择有效的 .zip 文件。");
+    }
+
+    const headerSource = typeof file.slice === "function" ? file.slice(0, 4) : file;
+    const headerBuffer =
+      typeof headerSource.arrayBuffer === "function"
+        ? await headerSource.arrayBuffer()
+        : headerSource;
+    const headerBytes =
+      headerBuffer instanceof Uint8Array
+        ? headerBuffer
+        : new Uint8Array(headerBuffer);
+    if (!isZipBytes(headerBytes)) {
+      throw new Error("请选择通过首页“导出资料”下载的 .zip 压缩包文件。");
+    }
+
+    let local;
+    try {
+      local = await requestJson("/api/catalog/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: file,
+        timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS,
+        fetchImpl,
+      });
+    } catch (error) {
+      const failure = new Error(
+        error.reason === "timeout"
+          ? "写入本地数据超时，请重试。"
+          : "写入本地数据失败，请确认 Anime Vault 服务正在运行。"
+      );
+      failure.reason = "local";
+      throw failure;
+    }
+
+    if (!local.ok || local.payload?.ok !== true || !Number.isInteger(local.payload.anime_count)) {
+      const failure = new Error(
+        collapseWhitespace(local.payload?.error) || "导入失败，请刷新页面并确认已解锁。"
+      );
+      failure.reason = "local";
+      throw failure;
+    }
+
+    return {
+      animeCount: local.payload.anime_count,
+      imageCount: Number.isInteger(local.payload.image_count) ? local.payload.image_count : 0,
+    };
   }
 
   /** 上传本地数据到备份服务器，返回统计信息。 */
@@ -664,6 +801,7 @@
     describeHttpError,
     checkConnection,
     loadLocalBackup,
+    exportCatalogArchive,
     importCatalogFile,
     uploadBackup,
     refreshFromBackup,

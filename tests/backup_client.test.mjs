@@ -260,41 +260,80 @@ test("checkConnection 识别出可访问但不是备份服务的地址", async (
   assert.match(result.message, /不是 Anime Vault 备份数据/);
 });
 
-test("导出和导入本地资料只访问本机接口", async () => {
+function zipResponse(status, bytes, extraHeaders = {}) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const headerMap = new Map(
+    Object.entries({ "content-type": "application/zip", ...extraHeaders }).map(([k, v]) => [
+      k.toLowerCase(),
+      String(v),
+    ])
+  );
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => headerMap.get(String(name).toLowerCase()) ?? null },
+    arrayBuffer: async () => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+    text: async () => new TextDecoder().decode(data),
+  };
+}
+
+const SAMPLE_ZIP_BYTES = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+
+test("导出和导入本地压缩包只访问本机接口", async () => {
   const fetchImpl = fetchStub({
-    "/api/backup/export": jsonResponse(200, BACKUP_PAYLOAD),
-    "/api/backup/import": jsonResponse(200, { ok: true, anime_count: 2 }),
+    "/api/catalog/export": zipResponse(200, SAMPLE_ZIP_BYTES, {
+      "content-disposition": 'attachment; filename="anime-vault-2026-12-18.zip"',
+      "x-anime-count": "2",
+      "x-image-count": "3",
+    }),
+    "/api/catalog/import": jsonResponse(200, { ok: true, anime_count: 2, image_count: 3 }),
   });
-  const { text, animeCount } = await backup.loadLocalBackup(fetchImpl);
-  assert.equal(animeCount, 2);
-  assert.deepEqual(JSON.parse(text), BACKUP_PAYLOAD);
-  assert.equal(await backup.importCatalogFile(text, fetchImpl), 2);
-  assert.deepEqual(fetchImpl.calls.map(({ url }) => url), ["/api/backup/export", "/api/backup/import"]);
+
+  const exported = await backup.exportCatalogArchive(fetchImpl);
+  assert.equal(exported.filename, "anime-vault-2026-12-18.zip");
+  assert.equal(exported.animeCount, 2);
+  assert.equal(exported.imageCount, 3);
+  assert.deepEqual(new Uint8Array(await exported.blob.arrayBuffer()), SAMPLE_ZIP_BYTES);
+
+  const imported = await backup.importCatalogFile(exported.blob, fetchImpl);
+  assert.deepEqual(imported, { animeCount: 2, imageCount: 3 });
+  assert.deepEqual(
+    fetchImpl.calls.map(({ url }) => url),
+    ["/api/catalog/export", "/api/catalog/import"]
+  );
   const { options } = fetchImpl.calls[1];
   assert.equal(options.method, "POST");
-  assert.deepEqual(options.headers, { "Content-Type": "application/json" });
-  assert.equal(options.body, text);
+  assert.deepEqual(options.headers, { "Content-Type": "application/zip" });
+  assert.equal(options.body, exported.blob);
 });
 
-test("本地资料导入在提交前拒绝损坏的文件、旧版完整备份和未知格式", async () => {
+test("本地压缩包导入在提交前拒绝空文件或非 zip 文件", async () => {
   const fetchImpl = fetchStub({});
-  await assert.rejects(backup.importCatalogFile("{", fetchImpl), /无法解析 JSON/);
-  for (const payload of [
-    { ...BACKUP_PAYLOAD, version: 1, anime: [] },
-    { ...BACKUP_PAYLOAD, format: "other" },
-    { ...BACKUP_PAYLOAD, anime: {} },
-  ]) {
-    await assert.rejects(backup.importCatalogFile(JSON.stringify(payload), fetchImpl), /导出资料/);
-  }
+  await assert.rejects(backup.importCatalogFile(null, fetchImpl), /选择要导入的/);
+  await assert.rejects(backup.importCatalogFile(new Blob([]), fetchImpl), /为空/);
+  await assert.rejects(
+    backup.importCatalogFile(new Blob([JSON.stringify(BACKUP_PAYLOAD)], { type: "application/json" }), fetchImpl),
+    /\.zip 压缩包/
+  );
   assert.equal(fetchImpl.calls.length, 0);
 });
 
-test("本地资料导入显示后端校验错误，并识别会话过期后的解锁页", async () => {
-  const text = JSON.stringify(BACKUP_PAYLOAD);
-  const invalid = fetchStub({ "/api/backup/import": jsonResponse(400, { error: "番剧标识重复" }) });
-  await assert.rejects(backup.importCatalogFile(text, invalid), /番剧标识重复/);
-  const locked = fetchStub({ "/api/backup/import": jsonResponse(200, "<html>解锁</html>") });
-  await assert.rejects(backup.importCatalogFile(text, locked), /解锁/);
+test("本地压缩包导出和导入显示后端校验错误，并识别会话过期后的解锁页", async () => {
+  const zipBlob = new Blob([SAMPLE_ZIP_BYTES], { type: "application/zip" });
+  const invalid = fetchStub({ "/api/catalog/import": jsonResponse(400, { error: "压缩包中缺少 catalog.json" }) });
+  await assert.rejects(backup.importCatalogFile(zipBlob, invalid), /catalog\.json/);
+  const lockedImport = fetchStub({ "/api/catalog/import": jsonResponse(200, "<html>解锁</html>") });
+  await assert.rejects(backup.importCatalogFile(zipBlob, lockedImport), /解锁/);
+  const lockedExport = fetchStub({
+    "/api/catalog/export": () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/html; charset=utf-8" },
+      arrayBuffer: async () => new TextEncoder().encode("<html>解锁</html>").buffer,
+      text: async () => "<html>解锁</html>",
+    }),
+  });
+  await assert.rejects(backup.exportCatalogArchive(lockedExport), /解锁/);
 });
 
 test("uploadBackup 上传本地导出并返回统计信息", async () => {

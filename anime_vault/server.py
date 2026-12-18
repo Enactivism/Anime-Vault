@@ -17,7 +17,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from .config import BASE_DIR, POSTER_DIR, STILLS_DIR
+from .config import (
+    ALLOWED_IMAGE_SUFFIXES,
+    BASE_DIR,
+    IMAGE_SUFFIX_BY_CONTENT_TYPE,
+    POSTER_DIR,
+    STILLS_DIR,
+)
 from .media import (
     episode_file_for_number,
     list_video_files,
@@ -44,7 +50,9 @@ from .repository import (
     delete_anime,
     get_anime,
     load_catalog,
+    export_catalog_archive,
     export_user_data,
+    import_catalog_archive,
     import_user_data,
     load_playback_activity,
     record_playback_activity,
@@ -59,28 +67,15 @@ from .repository import (
 )
 
 
-ALLOWED_IMAGE_SUFFIXES = {
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".gif",
-    ".webp",
-    ".bmp",
-    ".svg",
-    ".avif",
-}
-IMAGE_SUFFIX_BY_CONTENT_TYPE = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-    "image/bmp": ".bmp",
-    "image/svg+xml": ".svg",
-    "image/avif": ".avif",
-}
 UPLOAD_TARGETS = {
     "poster_file": (POSTER_DIR, "poster"),
     "still_file": (STILLS_DIR, "still"),
+}
+MAX_CATALOG_ARCHIVE_BYTES = 256 * 1024 * 1024
+ZIP_CONTENT_TYPES = {
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/octet-stream",
 }
 AUTH_COOKIE_NAME = "anime_vault_session"
 AUTH_SESSION_SECONDS = 12 * 60 * 60
@@ -93,8 +88,12 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.handle_authentication_gate():
             return
-        if unquote(urlparse(self.path).path) == "/api/backup/export":
+        route = unquote(urlparse(self.path).path)
+        if route == "/api/backup/export":
             self.export_backup()
+            return
+        if route == "/api/catalog/export":
+            self.export_catalog()
             return
         if self.handle_dynamic_route(include_body=True):
             return
@@ -123,6 +122,9 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/backup/import":
             self.import_backup()
+            return
+        if route == "/api/catalog/import":
+            self.import_catalog()
             return
         if route == "/anime/create":
             self.create_anime_entry()
@@ -1037,6 +1039,70 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             )
             return
         self.respond_json({"ok": True, "anime_count": count})
+
+    def export_catalog(self) -> None:
+        try:
+            archive_bytes, anime_count, image_count = export_catalog_archive()
+        except Exception as exc:
+            traceback.print_exc()
+            self.respond_json(
+                {"error": f"导出番剧资料压缩包失败：{exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            return
+        filename = f"anime-vault-{time.strftime('%Y-%m-%d')}.zip"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(archive_bytes)))
+        self.send_header("X-Anime-Count", str(anime_count))
+        self.send_header("X-Image-Count", str(image_count))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(archive_bytes)
+
+    def import_catalog(self) -> None:
+        raw_content_type = self.headers.get("Content-Type", "")
+        media_type = raw_content_type.split(";", 1)[0].strip().lower()
+        try:
+            content_length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self.respond_json({"error": "请求大小无效"}, HTTPStatus.BAD_REQUEST)
+            return
+        if content_length <= 0:
+            self.respond_json({"error": "请选择有效的 .zip 压缩包文件"}, HTTPStatus.BAD_REQUEST)
+            return
+        if content_length > MAX_CATALOG_ARCHIVE_BYTES:
+            self.respond_json(
+                {"error": f"压缩包体积超过 {MAX_CATALOG_ARCHIVE_BYTES // (1024 * 1024)} MiB 限制"},
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return
+
+        if media_type == "multipart/form-data":
+            _, uploaded_files = self.read_multipart_form_data()
+            uploaded = uploaded_files.get("file") or next(iter(uploaded_files.values()), None)
+            archive_bytes = uploaded.get("data", b"") if uploaded else b""
+        elif media_type in ZIP_CONTENT_TYPES:
+            archive_bytes = self.rfile.read(content_length)
+        else:
+            self.respond_json(
+                {"error": "请使用 .zip 压缩包上传番剧资料（application/zip 或 multipart/form-data）"},
+                HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        try:
+            anime_count, image_count = import_catalog_archive(archive_bytes)
+        except (ValueError, TypeError) as exc:
+            self.respond_json({"error": str(exc) or "压缩包数据无效"}, HTTPStatus.BAD_REQUEST)
+            return
+        except Exception as exc:
+            traceback.print_exc()
+            self.respond_json(
+                {"error": f"写入本地数据失败：{exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+            return
+        self.respond_json({"ok": True, "anime_count": anime_count, "image_count": image_count})
 
     def play_online_entry(self, slug: str) -> None:
         anime = get_anime(slug)

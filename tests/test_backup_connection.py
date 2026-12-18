@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,9 +31,12 @@ from anime_vault.server import create_server
 class BackupPanelTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.temp_dir.name) / "anime.db"
+        self.base_dir = Path(self.temp_dir.name)
+        self.db_path = self.base_dir / "anime.db"
         self.db_patch = patch("anime_vault.repository.DB_PATH", self.db_path)
+        self.base_patch = patch("anime_vault.repository.BASE_DIR", self.base_dir)
         self.db_patch.start()
+        self.base_patch.start()
         ensure_database()
         self.server = create_server("127.0.0.1", 0)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -42,6 +47,7 @@ class BackupPanelTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
         load_catalog.cache_clear()
+        self.base_patch.stop()
         self.db_patch.stop()
         self.temp_dir.cleanup()
 
@@ -115,7 +121,10 @@ class BackupPanelTests(unittest.TestCase):
         page = body.decode("utf-8")
         self.assertIn("data-catalog-export", page)
         self.assertIn("data-catalog-import", page)
-        self.assertIn('type="file" data-catalog-file accept=".json,application/json"', page)
+        self.assertIn(
+            'type="file" data-catalog-file accept=".zip,application/zip,application/x-zip-compressed"',
+            page,
+        )
         self.assertIn("data-catalog-message", page)
 
     def test_export_contains_only_catalog_metadata(self) -> None:
@@ -287,6 +296,177 @@ class BackupPanelTests(unittest.TestCase):
 
         self.assertEqual(status, 400)
         self.assertIn("application/json", result["error"])
+
+    def test_catalog_archive_export_and_import_bundle_images_and_preserve_playback(self) -> None:
+        poster_bytes = b"\x89PNG\r\n\x1a\nposter-binary"
+        still_bytes = b"\xff\xd8\xff\xe0still-binary"
+        (self.base_dir / "poster").mkdir(parents=True, exist_ok=True)
+        (self.base_dir / "Stills").mkdir(parents=True, exist_ok=True)
+        (self.base_dir / "poster" / "a.png").write_bytes(poster_bytes)
+        (self.base_dir / "Stills" / "a.jpg").write_bytes(still_bytes)
+
+        playback = {
+            "playback_url": "https://example.com/watch",
+            "episode_count": 12,
+        }
+        status, _ = self.import_backup({
+            "format": "anime-vault-backup",
+            "version": 1,
+            "anime": [{
+                "slug": "archive-a",
+                "title": "压缩包番剧 A",
+                "subtitle": "副标题",
+                "poster_path": "poster/a.png",
+                "still_path": "Stills/a.jpg",
+                **playback,
+            }, {
+                "slug": "archive-b",
+                "title": "共用海报番剧 B",
+                "poster_path": "poster/a.png",
+                "still_path": "Stills/missing.jpg",
+            }],
+            "episode_progress": [{"slug": "archive-a", "episode_number": 2, "position_seconds": 45.0}],
+            "playback_activity": [{"slug": "archive-a", "qualified_played_at": 1757840000}],
+            "media_library_paths": ["/media/anime"],
+        })
+        self.assertEqual(status, 200)
+
+        status, headers, archive_bytes = self.request("GET", "/api/catalog/export")
+        normalized_headers = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(status, 200)
+        self.assertEqual(normalized_headers["content-type"], "application/zip")
+        self.assertIn(".zip", normalized_headers["content-disposition"])
+        self.assertEqual(normalized_headers["x-anime-count"], "2")
+        self.assertEqual(normalized_headers["x-image-count"], "2")
+
+        with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
+            names = set(zf.namelist())
+            self.assertEqual(names, {"catalog.json", "poster/a.png", "Stills/a.jpg"})
+            manifest = json.loads(zf.read("catalog.json").decode("utf-8"))
+            self.assertEqual(manifest["format"], "anime-vault-backup")
+            self.assertEqual(manifest["version"], 2)
+            self.assertEqual(len(manifest["anime"]["metadata"]), 2)
+            self.assertEqual(zf.read("poster/a.png"), poster_bytes)
+            self.assertEqual(zf.read("Stills/a.jpg"), still_bytes)
+
+        # 删除磁盘图片并修改库中资料后，通过压缩包重新导入应恢复图片和资料，同时保留播放进度。
+        (self.base_dir / "poster" / "a.png").unlink()
+        (self.base_dir / "Stills" / "a.jpg").unlink()
+        self.import_backup({
+            "format": "anime-vault-backup",
+            "version": 2,
+            "anime": {"metadata": [{"slug": "archive-a", "title": "旧标题"}]},
+        })
+
+        status, _, body = self.request(
+            "POST",
+            "/api/catalog/import",
+            body=archive_bytes,
+            headers={"Content-Type": "application/zip"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "anime_count": 2, "image_count": 2})
+        self.assertEqual((self.base_dir / "poster" / "a.png").read_bytes(), poster_bytes)
+        self.assertEqual((self.base_dir / "Stills" / "a.jpg").read_bytes(), still_bytes)
+        restored = get_anime("archive-a")
+        self.assertEqual(restored["title"], "压缩包番剧 A")
+        self.assertEqual(restored["playback_url"], playback["playback_url"])
+        self.assertEqual(restored["episode_count"], playback["episode_count"])
+        self.assertEqual(load_episode_progress("archive-a")[2]["position_seconds"], 45.0)
+
+    def test_catalog_archive_import_supports_wrapped_folder_and_multipart(self) -> None:
+        buf = io.BytesIO()
+        manifest = {
+            "format": "anime-vault-backup",
+            "version": 2,
+            "anime": {"metadata": [
+                {"slug": "wrapped", "title": "带目录压缩包", "poster_path": "poster/w.webp"},
+            ]},
+        }
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("anime-export/catalog.json", json.dumps(manifest, ensure_ascii=False))
+            zf.writestr("anime-export/poster/w.webp", b"webp-data")
+
+        boundary = "zip-test-boundary"
+        multipart = b"".join([
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="file"; filename="backup.zip"\r\n',
+            b"Content-Type: application/zip\r\n\r\n",
+            buf.getvalue(),
+            b"\r\n",
+            f"--{boundary}--\r\n".encode(),
+        ])
+        status, _, body = self.request(
+            "POST",
+            "/api/catalog/import",
+            body=multipart,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "anime_count": 1, "image_count": 1})
+        self.assertEqual((self.base_dir / "poster" / "w.webp").read_bytes(), b"webp-data")
+        self.assertEqual(get_anime("wrapped")["title"], "带目录压缩包")
+
+    def test_catalog_archive_import_rejects_invalid_or_unsafe_archives_atomically(self) -> None:
+        invalid_cases: list[tuple[str, bytes, str]] = [
+            ("not a zip", b"not-a-zip", "压缩包格式无效"),
+        ]
+
+        missing_manifest = io.BytesIO()
+        with zipfile.ZipFile(missing_manifest, "w") as zf:
+            zf.writestr("poster/a.png", b"png")
+        invalid_cases.append(("missing manifest", missing_manifest.getvalue(), "catalog.json"))
+
+        bad_record = io.BytesIO()
+        with zipfile.ZipFile(bad_record, "w") as zf:
+            zf.writestr("catalog.json", json.dumps({
+                "format": "anime-vault-backup",
+                "version": 2,
+                "anime": {"metadata": [
+                    {"slug": "good", "title": "正常", "poster_path": "poster/good.png"},
+                    {"slug": "bad", "title": "异常", "keywords": 123},
+                ]},
+            }))
+            zf.writestr("poster/good.png", b"should-not-write")
+        invalid_cases.append(("invalid record", bad_record.getvalue(), "第 2 条"))
+
+        traversal = io.BytesIO()
+        with zipfile.ZipFile(traversal, "w") as zf:
+            zf.writestr("catalog.json", json.dumps({
+                "format": "anime-vault-backup",
+                "version": 2,
+                "anime": {"metadata": [
+                    {"slug": "evil", "title": "越界", "poster_path": "../evil.png"},
+                ]},
+            }))
+            zf.writestr("../evil.png", b"evil")
+        invalid_cases.append(("path traversal", traversal.getvalue(), "不安全"))
+
+        non_image = io.BytesIO()
+        with zipfile.ZipFile(non_image, "w") as zf:
+            zf.writestr("catalog.json", json.dumps({
+                "format": "anime-vault-backup",
+                "version": 2,
+                "anime": {"metadata": [
+                    {"slug": "script", "title": "脚本", "poster_path": "poster/run.py"},
+                ]},
+            }))
+            zf.writestr("poster/run.py", b"print(1)")
+        invalid_cases.append(("non-image", non_image.getvalue(), "不受支持"))
+
+        for label, archive_bytes, expected_msg in invalid_cases:
+            with self.subTest(case=label):
+                status, _, body = self.request(
+                    "POST",
+                    "/api/catalog/import",
+                    body=archive_bytes,
+                    headers={"Content-Type": "application/zip"},
+                )
+                self.assertEqual(status, 400)
+                self.assertIn(expected_msg, json.loads(body.decode("utf-8"))["error"])
+                self.assertEqual(load_catalog(), [])
+                self.assertFalse((self.base_dir / "poster" / "good.png").exists())
+                self.assertFalse((self.base_dir / "poster" / "run.py").exists())
 
 
 if __name__ == "__main__":

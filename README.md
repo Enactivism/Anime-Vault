@@ -221,10 +221,12 @@ git diff --check
 | `/animeko/subscription` | GET | Animeko 订阅配置 |
 | `/animeko/search?keyword=...` | GET | Animeko 搜索接口 |
 | `/animeko/anime/<slug>` | GET | Animeko 番剧详情和分集 |
-| `/api/backup/export` | GET | 导出番剧资料 JSON |
+| `/api/catalog/export` | GET | 导出全部番剧资料与图片为 `.zip` 压缩包 |
+| `/api/catalog/import` | POST | 从 `.zip` 压缩包导入番剧资料与图片 |
+| `/api/backup/export` | GET | 导出番剧资料 JSON（供云端备份使用） |
 | `/api/backup/import` | POST | 导入番剧资料或恢复旧版完整备份 |
 
-`/api/backup/import` 要求 `Content-Type: application/json`。设置网页访问密码后，Animeko 路由需要令牌；网页端的本地备份接口仍由浏览器会话保护。
+`/api/catalog/import` 接收 `application/zip`（或 `multipart/form-data`）；`/api/backup/import` 要求 `Content-Type: application/json`。设置网页访问密码后，Animeko 路由需要令牌；网页端的本地导出、导入和备份接口仍由浏览器会话保护。
 
 ## 首页和详情页
 
@@ -233,7 +235,7 @@ git diff --check
 - 点击海报进入详情页
 - 在搜索框输入标题、题材或关键词即时筛选
 - 点击“新增番剧”打开新增页面
-- 点击“导出资料”下载全部番剧资料，或点击“导入资料”选择本地 JSON 文件
+- 点击“导出资料”下载包含番剧资料和海报/剧照图片的本地 `.zip` 压缩包，或点击“导入资料”从本地 `.zip` 压缩包恢复
 - 按最近播放活动查看条目顺序
 
 详情页展示海报、横版剧照背景、标题、副标题、发行信息、制作公司、简介、播放地址、剧集演员、关键词、资料来源、剧集列表和上一次播放记录。点击“返回海报墙”回到首页，点击“编辑资料”进入编辑页面。
@@ -424,9 +426,9 @@ data/anime.db
 
 ### 本地导出与导入
 
-首页搜索框旁的“导出资料”会将全部馆藏资料下载为 `anime-vault-YYYY-MM-DD.json` 文件，包含简介、演员、关键词、资料来源等信息，以及海报和剧照的路径。剧集、播放地址和进度仅保存在本地，图片文件需另行复制。
+首页搜索框旁的“导出资料”会将全部馆藏资料与关联的本地海报、剧照图片一起打包下载为 `anime-vault-YYYY-MM-DD.zip` 压缩包。压缩包内包含记录元数据的 `catalog.json`（简介、演员、关键词、资料来源以及图片路径，格式与新版云端资料备份版本 `2` 一致），以及对应的 `poster/`、`Stills/` 等图片文件。剧集、播放地址和播放进度仅保存在本地。
 
-点击“导入资料”选择导出的 JSON 文件即可导入。相同 `slug` 的番剧会更新资料并保留剧集和播放进度，新条目会加入馆藏，已有的其他条目会保留。本地导入、导出可以独立使用，文件格式与新版云端资料备份（版本 `2`）相同。
+点击“导入资料”选择导出的 `.zip` 压缩包即可导入。压缩包内的图片会按相对路径恢复到本地目录，相同 `slug` 的番剧会更新资料并保留剧集和播放进度，新条目会加入馆藏，已有的其他条目会保留。
 
 ### 云端备份服务
 

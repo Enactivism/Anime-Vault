@@ -1,19 +1,45 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import re
 import secrets
 import sqlite3
+import stat
 import time
+import zipfile
+import zlib
 from functools import lru_cache
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .config import DB_PATH, DEFAULT_MEDIA_LIBRARY_DIRS
+from .config import (
+    ALLOWED_IMAGE_SUFFIXES,
+    BASE_DIR,
+    DB_PATH,
+    DEFAULT_MEDIA_LIBRARY_DIRS,
+)
 from .seed import CATALOG_SEED
 
 
 PASSWORD_HASH_ITERATIONS = 600_000
 CATALOG_BACKUP_VERSION = 2
+CATALOG_ARCHIVE_MANIFEST = "catalog.json"
+DISALLOWED_ARCHIVE_TOP_DIRS = {
+    ".git",
+    "data",
+    "anime_vault",
+    "templates",
+    "static",
+    "tests",
+    "docs",
+    "__pycache__",
+}
+MAX_ARCHIVE_MANIFEST_BYTES = 32 * 1024 * 1024
+MAX_ARCHIVE_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_ARCHIVE_TOTAL_BYTES = 256 * 1024 * 1024
+_EXTERNAL_URL_RE = re.compile(r"^(?:[a-z][a-z0-9+.\-]*:|//)", re.IGNORECASE)
 
 
 def ensure_database() -> None:
@@ -834,3 +860,201 @@ def _restore_legacy_backup(
         "INSERT INTO media_library_directory (path, position) VALUES (?, ?)",
         [(str(path), position) for position, path in enumerate(media_paths) if str(path).strip()],
     )
+
+
+def _normalize_archive_image_path(raw_path: str, strict: bool = False) -> str | None:
+    cleaned = raw_path.strip()
+    if not cleaned or _EXTERNAL_URL_RE.match(cleaned):
+        return None
+    normalized = cleaned.replace("\\", "/").lstrip("/")
+    if not normalized or "\x00" in normalized:
+        if strict:
+            raise ValueError(f"图片路径无效：{raw_path}")
+        return None
+    posix = PurePosixPath(normalized)
+    if (
+        posix.is_absolute()
+        or not posix.parts
+        or any(part in {"", ".", ".."} for part in posix.parts)
+        or posix.parts[0] in DISALLOWED_ARCHIVE_TOP_DIRS
+        or posix.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES
+    ):
+        if strict:
+            raise ValueError(f"图片路径不安全或格式不受支持：{raw_path}")
+        return None
+    return posix.as_posix()
+
+
+def _resolve_archive_disk_path(arcname: str, root_dir: Path) -> Path:
+    resolved_root = root_dir.resolve()
+    target = (resolved_root / arcname).resolve()
+    if not target.is_relative_to(resolved_root):
+        raise ValueError(f"图片路径超出允许目录：{arcname}")
+    return target
+
+
+def _find_archive_manifest(zf: zipfile.ZipFile) -> tuple[zipfile.ZipInfo, str]:
+    entries = {
+        info.filename.replace("\\", "/"): info
+        for info in zf.infolist()
+        if not info.is_dir() and not info.filename.replace("\\", "/").startswith("__MACOSX/")
+    }
+    if CATALOG_ARCHIVE_MANIFEST in entries:
+        return entries[CATALOG_ARCHIVE_MANIFEST], ""
+
+    top_dirs = {
+        name.split("/", 1)[0]
+        for name in entries
+        if "/" in name
+    }
+    if len(top_dirs) == 1 and all("/" in name for name in entries):
+        prefix = f"{next(iter(top_dirs))}/"
+        candidate = f"{prefix}{CATALOG_ARCHIVE_MANIFEST}"
+        if candidate in entries:
+            return entries[candidate], prefix
+
+    raise ValueError("压缩包中缺少 catalog.json，请确认这是通过“导出资料”生成的压缩包。")
+
+
+def _read_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    if stat.S_ISLNK(info.external_attr >> 16):
+        raise ValueError(f"压缩包中包含不支持的符号链接：{info.filename}")
+    if info.file_size > max_bytes:
+        raise ValueError(f"{label}体积过大（超过 {max_bytes // (1024 * 1024)} MiB 限制）")
+    try:
+        with zf.open(info, "r") as stream:
+            data = stream.read(max_bytes + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        raise ValueError(f"读取压缩包内容失败（{info.filename}）：{exc}") from exc
+    if len(data) > max_bytes:
+        raise ValueError(f"{label}体积过大（超过 {max_bytes // (1024 * 1024)} MiB 限制）")
+    return data
+
+
+def export_catalog_archive(base_dir: Path | None = None) -> tuple[bytes, int, int]:
+    """Export catalog metadata and referenced local images as a ZIP archive."""
+    root_dir = (base_dir or BASE_DIR).resolve()
+    payload = export_user_data()
+    catalog = payload["anime"]["metadata"]
+    manifest_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+    buffer = io.BytesIO()
+    seen_arcnames: set[str] = set()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(CATALOG_ARCHIVE_MANIFEST, manifest_bytes)
+        for record in catalog:
+            for field in ("poster_path", "still_path"):
+                arcname = _normalize_archive_image_path(str(record.get(field, "") or ""))
+                if not arcname or arcname in seen_arcnames:
+                    continue
+                disk_path = _resolve_archive_disk_path(arcname, root_dir)
+                if not disk_path.is_file():
+                    continue
+                zf.write(disk_path, arcname=arcname)
+                seen_arcnames.add(arcname)
+
+    return buffer.getvalue(), len(catalog), len(seen_arcnames)
+
+
+def import_catalog_archive(
+    archive_bytes: bytes,
+    base_dir: Path | None = None,
+) -> tuple[int, int]:
+    """Import catalog metadata and referenced images from a ZIP archive."""
+    if not archive_bytes:
+        raise ValueError("压缩包为空，请选择有效的 .zip 番剧资料压缩包")
+    root_dir = (base_dir or BASE_DIR).resolve()
+
+    try:
+        zf_context = zipfile.ZipFile(io.BytesIO(archive_bytes), "r")
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ValueError("压缩包格式无效，请选择通过“导出资料”生成的 .zip 文件") from exc
+
+    with zf_context as zf:
+        manifest_info, prefix = _find_archive_manifest(zf)
+        manifest_raw = _read_zip_member(
+            zf, manifest_info, MAX_ARCHIVE_MANIFEST_BYTES, "catalog.json"
+        )
+        try:
+            payload = json.loads(manifest_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("压缩包中的 catalog.json 无法解析，请检查文件是否损坏") from exc
+
+        if (
+            not isinstance(payload, dict)
+            or payload.get("format") != "anime-vault-backup"
+            or type(payload.get("version")) is not int
+            or payload.get("version") != CATALOG_BACKUP_VERSION
+            or not isinstance(payload.get("anime"), dict)
+            or not isinstance(payload["anime"].get("metadata"), list)
+        ):
+            raise ValueError("请选择通过首页“导出资料”下载的番剧资料压缩包")
+
+        records = payload["anime"]["metadata"]
+        seen_slugs: set[str] = set()
+        for position, record in enumerate(records, start=1):
+            if not isinstance(record, dict):
+                raise ValueError("压缩包中的番剧记录无效")
+            _validate_catalog_metadata(record, position)
+            slug = _backup_text(record, "slug").strip()
+            title = _backup_text(record, "title").strip()
+            if not slug or not title or slug in seen_slugs:
+                raise ValueError("压缩包中的番剧标识无效或重复")
+            seen_slugs.add(slug)
+
+        entries_by_relpath: dict[str, zipfile.ZipInfo] = {}
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member_name = info.filename.replace("\\", "/")
+            if member_name.startswith("__MACOSX/"):
+                continue
+            if prefix and member_name.startswith(prefix):
+                member_name = member_name[len(prefix):]
+            entries_by_relpath[member_name] = info
+
+        images_to_write: list[tuple[Path, bytes]] = []
+        seen_arcnames: set[str] = set()
+        total_bytes = len(manifest_raw)
+
+        for record in records:
+            for field in ("poster_path", "still_path"):
+                raw_path = _backup_text(record, field)
+                if not raw_path.strip() or _EXTERNAL_URL_RE.match(raw_path.strip()):
+                    continue
+                candidate_key = raw_path.strip().replace("\\", "/").lstrip("/")
+                info = entries_by_relpath.get(candidate_key)
+                if info is None:
+                    # Only reject path traversal if the path itself tries to escape;
+                    # missing image files are allowed when metadata references an unbundled path.
+                    if ".." in PurePosixPath(candidate_key).parts or "\x00" in candidate_key:
+                        raise ValueError(f"图片路径不安全：{raw_path}")
+                    continue
+
+                arcname = _normalize_archive_image_path(raw_path, strict=True)
+                assert arcname is not None
+                if arcname in seen_arcnames:
+                    continue
+                disk_path = _resolve_archive_disk_path(arcname, root_dir)
+                image_bytes = _read_zip_member(
+                    zf, info, MAX_ARCHIVE_IMAGE_BYTES, f"图片 {arcname}"
+                )
+                total_bytes += len(image_bytes)
+                if total_bytes > MAX_ARCHIVE_TOTAL_BYTES:
+                    raise ValueError(
+                        f"压缩包解压总大小超过 {MAX_ARCHIVE_TOTAL_BYTES // (1024 * 1024)} MiB 限制"
+                    )
+                images_to_write.append((disk_path, image_bytes))
+                seen_arcnames.add(arcname)
+
+    anime_count = import_user_data(payload)
+    for disk_path, image_bytes in images_to_write:
+        disk_path.parent.mkdir(parents=True, exist_ok=True)
+        disk_path.write_bytes(image_bytes)
+
+    return anime_count, len(images_to_write)
