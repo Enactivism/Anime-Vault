@@ -313,6 +313,79 @@ class CreateM3U8AnimeTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(head_body, b"")
 
+    def test_players_render_seek_controls_for_10s_and_85s(self) -> None:
+        local_html = render_episode_section({
+            "slug": "local-seek-test",
+            "title": "本地测试",
+            "playback_mode": "local",
+            "local_media_dir": "",
+            "episode_count": 0,
+            "resource_type": "link",
+            "last_played_episode": 0,
+        })
+        for expected in (
+            'data-player-seek-offset="-10"',
+            'data-player-seek-offset="10"',
+            'data-player-seek-offset="85"',
+            "player-icon--seek",
+            "player-icon--fs-enter",
+            ">10<",
+            ">85<",
+        ):
+            self.assertIn(expected, local_html)
+
+        playlist = (
+            "#EXTM3U\n"
+            "#EXTINF:-1,测试 第01集\n"
+            "https://media.example.test/episode-01.mp4\n"
+        ).encode("utf-8")
+        payload, boundary = multipart_payload(
+            {
+                "slug": "playlist-seek-test",
+                "title": "播放列表测试",
+                "resource_type": "playlist",
+                "playback_mode": "online",
+            },
+            "test.m3u8",
+            playlist,
+        )
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_address[1], timeout=5
+        )
+        connection.request(
+            "POST",
+            "/anime/create",
+            body=payload,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        self.assertEqual(response.status, 303)
+
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_address[1], timeout=5
+        )
+        connection.request("GET", "/anime/playlist-seek-test/episode/1")
+        response = connection.getresponse()
+        player_html = response.read().decode("utf-8")
+        connection.close()
+
+        self.assertEqual(response.status, 200)
+        for expected in (
+            "data-playlist-player",
+            "data-local-player-stage",
+            "/static/app.js",
+            'data-player-seek-offset="-10"',
+            'data-player-seek-offset="10"',
+            'data-player-seek-offset="85"',
+            "player-icon--seek",
+            ">10<",
+            ">85<",
+        ):
+            self.assertIn(expected, player_html)
+        self.assertNotIn("controls autoplay", player_html)
+
 
 if __name__ == "__main__":
     unittest.main()

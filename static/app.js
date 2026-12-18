@@ -808,7 +808,7 @@ const syncPlaybackModeControls = (container) => {
 
 document.querySelectorAll("form").forEach((form) => syncPlaybackModeControls(form));
 
-const localPlayer = document.querySelector("[data-local-player]");
+const localPlayer = document.querySelector("[data-local-player], [data-playlist-player]");
 
 if (localPlayer instanceof HTMLElement) {
   const video = localPlayer.querySelector("[data-local-video]");
@@ -821,11 +821,12 @@ if (localPlayer instanceof HTMLElement) {
   const currentTimeText = localPlayer.querySelector("[data-player-current]");
   const durationText = localPlayer.querySelector("[data-player-duration]");
   const volumeInput = localPlayer.querySelector("[data-player-volume]");
-  const volumeIcon = localPlayer.querySelector("[data-player-volume-icon]");
+  const muteButton = localPlayer.querySelector("[data-player-mute]");
   const speedSelect = localPlayer.querySelector("[data-player-speed]");
   const fullscreenButton = localPlayer.querySelector("[data-player-fullscreen]");
   const prevButton = localPlayer.querySelector("[data-player-prev]");
   const nextButton = localPlayer.querySelector("[data-player-next]");
+  const seekButtons = Array.from(localPlayer.querySelectorAll("[data-player-seek-offset]"));
   const mpvLink = localPlayer.querySelector("[data-mpv-link]");
 
   if (video instanceof HTMLVideoElement) {
@@ -909,7 +910,6 @@ if (localPlayer instanceof HTMLElement) {
         if (!(button instanceof HTMLButtonElement)) {
           return;
         }
-        button.textContent = playing ? "暂停" : "▶";
         button.setAttribute("aria-label", playing ? "暂停" : "播放");
       });
       localPlayer.dataset.playing = playing ? "true" : "false";
@@ -937,8 +937,10 @@ if (localPlayer instanceof HTMLElement) {
         volumeInput.value = String(volume);
         setRangeProgress(volumeInput, volume);
       }
-      if (volumeIcon instanceof HTMLElement) {
-        volumeIcon.textContent = volume === 0 ? "静音" : "音量";
+      const muted = volume === 0;
+      localPlayer.dataset.muted = muted ? "true" : "false";
+      if (muteButton instanceof HTMLButtonElement) {
+        muteButton.setAttribute("aria-label", muted ? "取消静音" : "静音");
       }
     };
 
@@ -968,6 +970,7 @@ if (localPlayer instanceof HTMLElement) {
     };
 
     const progressUrl = localPlayer.dataset.progressUrl || "";
+    const storageKey = localPlayer.dataset.storageKey || "";
     let pendingResumeTime = null;
     let saveProgressTimer = 0;
     let lastSavedAt = 0;
@@ -986,6 +989,22 @@ if (localPlayer instanceof HTMLElement) {
     };
 
     const persistProgress = ({ completed = false, immediate = false } = {}) => {
+      if (storageKey) {
+        if (!currentEpisodeLoaded && !completed) {
+          return;
+        }
+        try {
+          if (completed) {
+            localStorage.removeItem(storageKey);
+          } else if (Number.isFinite(video.currentTime)) {
+            localStorage.setItem(storageKey, String(video.currentTime));
+          }
+        } catch {
+          // 忽略隐私模式下 localStorage 不可用的情况
+        }
+        return;
+      }
+
       const link = activeEpisodeLink();
       if (!link || !progressUrl) {
         return;
@@ -1126,6 +1145,9 @@ if (localPlayer instanceof HTMLElement) {
     });
 
     video.addEventListener("click", togglePlayback);
+    video.addEventListener("dblclick", () => {
+      fullscreenButton?.click();
+    });
 
     if (mpvLink instanceof HTMLAnchorElement) {
       mpvLink.addEventListener("click", (event) => {
@@ -1156,11 +1178,38 @@ if (localPlayer instanceof HTMLElement) {
       });
     }
 
+    if (muteButton instanceof HTMLButtonElement) {
+      muteButton.addEventListener("click", () => {
+        if (video.muted || video.volume === 0) {
+          video.muted = false;
+          if (video.volume === 0) {
+            video.volume = 0.8;
+          }
+        } else {
+          video.muted = true;
+        }
+        syncVolume();
+      });
+    }
+
     if (speedSelect instanceof HTMLSelectElement) {
       speedSelect.addEventListener("change", () => {
         video.playbackRate = Number(speedSelect.value) || 1;
       });
     }
+
+    const seekBy = (offsetSeconds) => {
+      if (!Number.isFinite(offsetSeconds)) {
+        return;
+      }
+      const current = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      const hasDuration = Number.isFinite(video.duration) && video.duration > 0;
+      const maxTime = hasDuration ? video.duration : Number.POSITIVE_INFINITY;
+      video.currentTime = Math.max(0, Math.min(maxTime, current + offsetSeconds));
+      syncTime();
+      persistProgress();
+      showPlayerControls();
+    };
 
     if (prevButton instanceof HTMLButtonElement) {
       prevButton.addEventListener("click", () => playRelativeEpisode(-1));
@@ -1170,7 +1219,25 @@ if (localPlayer instanceof HTMLElement) {
       nextButton.addEventListener("click", () => playRelativeEpisode(1));
     }
 
+    seekButtons.forEach((button) => {
+      if (!(button instanceof HTMLButtonElement)) {
+        return;
+      }
+      button.addEventListener("click", () => {
+        const offset = Number(button.getAttribute("data-player-seek-offset"));
+        seekBy(offset);
+      });
+    });
+
     if (fullscreenButton instanceof HTMLButtonElement && stage instanceof HTMLElement) {
+      const syncFullscreenState = () => {
+        const isFullscreen = document.fullscreenElement === stage;
+        localPlayer.dataset.fullscreen = isFullscreen ? "true" : "false";
+        fullscreenButton.setAttribute("aria-label", isFullscreen ? "退出全屏" : "全屏");
+      };
+      document.addEventListener("fullscreenchange", syncFullscreenState);
+      syncFullscreenState();
+
       fullscreenButton.addEventListener("click", () => {
         if (document.fullscreenElement) {
           document.exitFullscreen?.();
@@ -1201,12 +1268,10 @@ if (localPlayer instanceof HTMLElement) {
           togglePlayback();
         } else if (event.key === "ArrowLeft") {
           event.preventDefault();
-          video.currentTime = Math.max(0, video.currentTime - 5);
-          persistProgress();
+          seekBy(-5);
         } else if (event.key === "ArrowRight") {
           event.preventDefault();
-          video.currentTime = Math.min(video.duration || video.currentTime + 5, video.currentTime + 5);
-          persistProgress();
+          seekBy(5);
         } else if (event.key.toLowerCase() === "f") {
           event.preventDefault();
           fullscreenButton?.click();
@@ -1278,10 +1343,19 @@ if (localPlayer instanceof HTMLElement) {
     const initialLink = activeEpisodeLink();
     if (initialLink) {
       pendingResumeTime = resumeTimeFor(initialLink);
-      if (video.readyState >= 1) {
-        currentEpisodeLoaded = true;
-        applyPendingResume();
+    } else if (storageKey) {
+      try {
+        const savedPosition = Number.parseFloat(localStorage.getItem(storageKey) || "");
+        if (Number.isFinite(savedPosition) && savedPosition > 0) {
+          pendingResumeTime = savedPosition;
+        }
+      } catch {
+        // 忽略 localStorage 读取异常
       }
+    }
+    if (pendingResumeTime !== null && video.readyState >= 1) {
+      currentEpisodeLoaded = true;
+      applyPendingResume();
     }
 
     syncEpisodeButtons();

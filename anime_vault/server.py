@@ -43,6 +43,7 @@ from .renderers import (
     render_playback_section,
     render_source_list,
     render_template,
+    render_video_player_stage,
 )
 from .repository import (
     anime_exists,
@@ -1154,13 +1155,21 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             if episode_number < episode_count:
                 next_link = f'<a href="/anime/{quote(slug)}/episode/{episode_number + 1}" class="nav-link">下一集 ➡</a>'
 
+            storage_key = html.escape(f"av_progress_{slug}_{episode_number}", quote=True)
+            player_stage = render_video_player_stage(
+                target_url,
+                include_episode_nav=False,
+                autoplay=True,
+                video_id="video-player",
+            )
             page = f'''<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{ep_title} - {title} - Anime Vault</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261204-redesign">
+  <link rel="stylesheet" href="/static/styles.css?v=20261218-icons">
+  <script defer src="/static/app.js?v=20261218-icons"></script>
   <style>
     .playlist-player-shell {{
       width: min(1240px, calc(100% - 32px));
@@ -1213,15 +1222,6 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
       background: rgba(244, 63, 94, 0.16);
       border-color: rgba(244, 63, 94, 0.55);
     }}
-    .playlist-video {{
-      width: 100%;
-      max-height: 76vh;
-      aspect-ratio: 16 / 9;
-      background: #000;
-      border-radius: var(--radius-md);
-      border: 1px solid var(--line);
-      outline: none;
-    }}
     .episode-grid {{
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
@@ -1269,10 +1269,9 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
           {next_link}
         </div>
       </div>
-      <video id="video-player" class="playlist-video" controls autoplay preload="metadata">
-        <source src="{video_url}" type="video/mp4">
-        您的浏览器不支持视频播放。
-      </video>
+      <div class="local-player playlist-player" data-playlist-player data-storage-key="{storage_key}">
+        {player_stage}
+      </div>
       <div class="episode-grid">
 '''
             for i in range(1, episode_count + 1):
@@ -1282,22 +1281,6 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             page += '''    </div>
     </main>
   </div>
-  <script>
-    // 记住播放进度
-    const video = document.getElementById('video-player');
-    const storageKey = 'av_progress_''' + slug + '''_' + ''' + str(episode_number) + ''';
-    const saved = localStorage.getItem(storageKey);
-    if (saved) {{
-      const pos = parseFloat(saved);
-      if (pos > 0 && pos < video.duration) video.currentTime = pos;
-    }}
-    video.addEventListener('timeupdate', () => {{
-      localStorage.setItem(storageKey, video.currentTime.toString());
-    }});
-    video.addEventListener('ended', () => {{
-      localStorage.removeItem(storageKey);
-    }});
-  </script>
 </body>
 </html>'''
             self.respond_html(page)

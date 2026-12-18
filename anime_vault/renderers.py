@@ -435,6 +435,128 @@ def local_episode_source_label(file_path: Path, base_dir: Path, group_label: str
     return " / ".join(labels)
 
 
+def render_video_player_stage(
+    video_src: str,
+    *,
+    include_episode_nav: bool = False,
+    autoplay: bool = False,
+    video_id: str = "",
+) -> str:
+    """Render the shared custom video player stage with SVG icon controls."""
+    prev_button = (
+        '<button class="local-player__icon-button" type="button" data-player-prev aria-label="上一集" title="上一集">'
+        '<svg class="player-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<polygon points="19 20 9 12 19 4 19 20" fill="currentColor"/>'
+        '<line x1="5" y1="19" x2="5" y2="5"/>'
+        "</svg>"
+        "</button>"
+        if include_episode_nav
+        else ""
+    )
+    next_button = (
+        '<button class="local-player__icon-button" type="button" data-player-next aria-label="下一集" title="下一集">'
+        '<svg class="player-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<polygon points="5 4 15 12 5 20 5 4" fill="currentColor"/>'
+        '<line x1="19" y1="5" x2="19" y2="19"/>'
+        "</svg>"
+        "</button>"
+        if include_episode_nav
+        else ""
+    )
+    id_attr = f' id="{html.escape(video_id, quote=True)}"' if video_id else ""
+    autoplay_attr = " autoplay playsinline" if autoplay else " playsinline"
+    return f"""
+          <div class="local-player__stage" data-local-player-stage tabindex="0">
+            <video{id_attr} class="local-player__video" data-local-video preload="metadata"{autoplay_attr} src="{html.escape(video_src, quote=True)}"></video>
+            <button class="local-player__center-play" type="button" data-player-toggle aria-label="播放">
+              <svg class="player-icon player-icon--center-play" viewBox="0 0 24 24" width="28" height="28" fill="currentColor" aria-hidden="true">
+                <path d="M8 5.14a1 1 0 0 1 1.52-.85l10.5 6.86a1 1 0 0 1 0 1.7l-10.5 6.86A1 1 0 0 1 8 18.86V5.14Z"/>
+              </svg>
+            </button>
+            <div class="local-player__controls" data-player-controls>
+              <label class="local-player__timeline" aria-label="播放进度">
+                <input data-player-seek type="range" min="0" max="1000" value="0" step="1">
+              </label>
+              <div class="local-player__control-row">
+                <div class="local-player__control-group">
+                  {prev_button}
+                  <button class="local-player__play-button" type="button" data-player-toggle aria-label="播放" title="播放 / 暂停">
+                    <svg class="player-icon player-icon--play" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                      <path d="M8 5.14a1 1 0 0 1 1.52-.85l10.5 6.86a1 1 0 0 1 0 1.7l-10.5 6.86A1 1 0 0 1 8 18.86V5.14Z"/>
+                    </svg>
+                    <svg class="player-icon player-icon--pause" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+                      <rect x="6" y="4.5" width="4.2" height="15" rx="1.4"/>
+                      <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4"/>
+                    </svg>
+                  </button>
+                  {next_button}
+                  <button class="local-player__icon-button local-player__seek-button" type="button" data-player-seek-offset="-10" aria-label="后退 10 秒" title="后退 10 秒">
+                    <svg class="player-icon player-icon--seek" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+                      <path d="M3 3v5h5"/>
+                      <text x="12" y="15.2" text-anchor="middle" font-family="system-ui, sans-serif" font-size="7.6" font-weight="800" fill="currentColor" stroke="none">10</text>
+                    </svg>
+                  </button>
+                  <button class="local-player__icon-button local-player__seek-button" type="button" data-player-seek-offset="10" aria-label="前进 10 秒" title="前进 10 秒">
+                    <svg class="player-icon player-icon--seek" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+                      <path d="M21 3v5h-5"/>
+                      <text x="12" y="15.2" text-anchor="middle" font-family="system-ui, sans-serif" font-size="7.6" font-weight="800" fill="currentColor" stroke="none">10</text>
+                    </svg>
+                  </button>
+                  <button class="local-player__icon-button local-player__seek-button local-player__seek-button--op" type="button" data-player-seek-offset="85" aria-label="前进 85 秒" title="前进 85 秒">
+                    <svg class="player-icon player-icon--seek" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+                      <path d="M21 3v5h-5"/>
+                      <text x="12" y="15.2" text-anchor="middle" font-family="system-ui, sans-serif" font-size="7.6" font-weight="800" fill="currentColor" stroke="none">85</text>
+                    </svg>
+                  </button>
+                  <span class="local-player__time"><span data-player-current>00:00</span> / <span data-player-duration>00:00</span></span>
+                </div>
+                <div class="local-player__control-group local-player__control-group--right">
+                  <div class="local-player__volume">
+                    <button class="local-player__icon-button" type="button" data-player-mute aria-label="静音" title="静音 / 取消静音">
+                      <svg class="player-icon player-icon--vol" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <svg class="player-icon player-icon--muted" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/>
+                        <line x1="22" y1="9" x2="16" y2="15"/>
+                        <line x1="16" y1="9" x2="22" y2="15"/>
+                      </svg>
+                    </button>
+                    <input data-player-volume type="range" min="0" max="1" value="1" step="0.01" aria-label="音量">
+                  </div>
+                  <select class="local-player__speed" data-player-speed aria-label="播放速度" title="播放速度">
+                    <option value="0.75">0.75x</option>
+                    <option value="1" selected>1.0x</option>
+                    <option value="1.25">1.25x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2">2.0x</option>
+                  </select>
+                  <button class="local-player__icon-button" type="button" data-player-fullscreen aria-label="全屏" title="全屏 / 退出全屏">
+                    <svg class="player-icon player-icon--fs-enter" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M8 3H5a2 2 0 0 0-2 2v3"/>
+                      <path d="M21 8V5a2 2 0 0 0-2-2h-3"/>
+                      <path d="M3 16v3a2 2 0 0 0 2 2h3"/>
+                      <path d="M16 21h3a2 2 0 0 0 2-2v-3"/>
+                    </svg>
+                    <svg class="player-icon player-icon--fs-exit" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M8 3v3a2 2 0 0 1-2 2H3"/>
+                      <path d="M21 8h-3a2 2 0 0 1-2-2V3"/>
+                      <path d="M3 16h3a2 2 0 0 1 2 2v3"/>
+                      <path d="M16 21v-3a2 2 0 0 1 2-2h3"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+    """.strip()
+
+
 def render_episode_section(anime: dict[str, Any]) -> str:
     mode = playback_mode(anime)
     playlist_episodes = (
@@ -601,6 +723,7 @@ def render_episode_section(anime: dict[str, Any]) -> str:
         initial_title = selected_title if has_initial else "选择剧集开始播放"
         hidden_attr = "" if has_initial else " hidden"
         mpv_hidden_attr = "" if has_initial else " hidden"
+        player_stage = render_video_player_stage(initial_src, include_episode_nav=True)
         local_player = f"""
         <div class="local-player" data-local-player data-progress-url="/anime/{quote(anime['slug'])}/episodes/progress"{hidden_attr}>
           <div class="local-player__head">
@@ -613,37 +736,7 @@ def render_episode_section(anime: dict[str, Any]) -> str:
               <span class="local-player__badge">本地播放</span>
             </div>
           </div>
-          <div class="local-player__stage" data-local-player-stage tabindex="0">
-            <video class="local-player__video" data-local-video preload="metadata" src="{html.escape(initial_src, quote=True)}"></video>
-            <button class="local-player__center-play" type="button" data-player-toggle aria-label="播放">▶</button>
-            <div class="local-player__controls" data-player-controls>
-              <label class="local-player__timeline" aria-label="播放进度">
-                <input data-player-seek type="range" min="0" max="1000" value="0" step="1">
-              </label>
-              <div class="local-player__control-row">
-                <div class="local-player__control-group">
-                  <button class="local-player__icon-button" type="button" data-player-prev aria-label="上一集">上一集</button>
-                  <button class="local-player__play-button" type="button" data-player-toggle aria-label="播放">▶</button>
-                  <button class="local-player__icon-button" type="button" data-player-next aria-label="下一集">下一集</button>
-                  <span class="local-player__time"><span data-player-current>00:00</span> / <span data-player-duration>00:00</span></span>
-                </div>
-                <div class="local-player__control-group local-player__control-group--right">
-                  <label class="local-player__volume" aria-label="音量">
-                    <span data-player-volume-icon>音量</span>
-                    <input data-player-volume type="range" min="0" max="1" value="1" step="0.01">
-                  </label>
-                  <select class="local-player__speed" data-player-speed aria-label="播放速度">
-                    <option value="0.75">0.75x</option>
-                    <option value="1" selected>1.0x</option>
-                    <option value="1.25">1.25x</option>
-                    <option value="1.5">1.5x</option>
-                    <option value="2">2.0x</option>
-                  </select>
-                  <button class="local-player__icon-button" type="button" data-player-fullscreen aria-label="全屏">全屏</button>
-                </div>
-              </div>
-            </div>
-          </div>
+          {player_stage}
         </div>
         """.strip()
 
