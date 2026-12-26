@@ -1714,14 +1714,19 @@ if (localPlayer instanceof HTMLElement) {
     let watchedSeconds = 0;
     let lastPlaybackSample = null;
 
+    const AUTO_COMPLETE_RATIO = 0.85;
+    let autoCompletedEpisodeKey = "";
+
     const normalizedProgress = (completed = false) => {
       const duration = Number.isFinite(video.duration) ? video.duration : 0;
       let position = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-      const finished = completed || (duration > 0 && position >= Math.max(0, duration - 2));
-      if (finished && duration > 0) {
+      const reachedEnd = completed || (duration > 0 && position >= Math.max(0, duration - 2));
+      const reachedThreshold = duration > 0 && (position / duration) >= AUTO_COMPLETE_RATIO;
+      const finished = reachedEnd || reachedThreshold;
+      if (reachedEnd && duration > 0) {
         position = duration;
       }
-      return { position, duration, completed: finished };
+      return { position, duration, completed: finished, reachedEnd };
     };
 
     const persistProgress = ({ completed = false, immediate = false } = {}) => {
@@ -1755,12 +1760,17 @@ if (localPlayer instanceof HTMLElement) {
       }
 
       const progress = normalizedProgress(completed);
+      const episodeKey = `${progressUrl}#${episodeNumber}`;
+      const crossedAutoComplete = progress.completed && autoCompletedEpisodeKey !== episodeKey;
+      if (progress.completed) {
+        autoCompletedEpisodeKey = episodeKey;
+      }
       if (link) {
         writeLinkProgress(link, progress.position, progress.duration, progress.completed);
       }
       if (storageKey) {
         try {
-          if (progress.completed) {
+          if (progress.reachedEnd) {
             localStorage.removeItem(storageKey);
           } else if (Number.isFinite(progress.position) && progress.position > 0) {
             localStorage.setItem(storageKey, String(progress.position));
@@ -1789,7 +1799,7 @@ if (localPlayer instanceof HTMLElement) {
         }).catch(() => {});
       };
 
-      if (immediate) {
+      if (immediate || crossedAutoComplete) {
         send();
         return;
       }

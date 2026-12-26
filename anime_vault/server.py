@@ -106,6 +106,9 @@ ZIP_CONTENT_TYPES = {
 }
 AUTH_COOKIE_NAME = "anime_vault_session"
 AUTH_SESSION_SECONDS = 12 * 60 * 60
+AUTO_COMPLETE_RATIO = 0.85
+_BGM_PUSH_IN_FLIGHT_LOCK = threading.Lock()
+_BGM_PUSH_IN_FLIGHT: set[tuple[str, int, int]] = set()
 
 
 class AnimeRequestHandler(SimpleHTTPRequestHandler):
@@ -1177,6 +1180,8 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         except ValueError:
             watched_seconds = 0.0
         completed = form_data.get("completed", ["0"])[0] == "1"
+        if duration_seconds > 0 and position_seconds / duration_seconds >= AUTO_COMPLETE_RATIO:
+            completed = True
 
         save_episode_progress(
             slug=slug,
@@ -1277,9 +1282,18 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 f"在 Bangumi 条目 #{subject_id} 中未找到第 {target_episode_number} 集。",
                 status=404,
             )
-        client.set_episode_status(int(episode["id"]), 2)
-        episode["status"] = 2
-        state["ep_status"] = compute_watched_count(state.get("episodes", []))
+        if int(episode.get("status", 0) or 0) != 2:
+            client.set_episode_status(int(episode["id"]), 2)
+            episode["status"] = 2
+        episodes = state.get("episodes", [])
+        state["ep_status"] = compute_watched_count(episodes)
+        if (
+            episodes
+            and state["ep_status"] == len(episodes)
+            and int(state.get("collection_type", 0) or 0) != 2
+        ):
+            client.set_collection_status(subject_id, 2)
+            state["collection_type"] = 2
         state["synced_at"] = time.time()
         save_bangumi_subject_state(slug, state)
         return state
@@ -1297,12 +1311,25 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if not settings.get("access_token") or not settings.get("auto_sync"):
             return
         target_episode = display_episode_number(anime, episode_number)
+        cached = load_bangumi_subject_state(slug)
+        if cached and int(cached.get("subject_id", 0) or 0) == subject_id:
+            cached_ep = find_episode_by_number(cached.get("episodes", []), target_episode)
+            if cached_ep is not None and int(cached_ep.get("status", 0) or 0) == 2:
+                return
+        key = (slug, subject_id, target_episode)
+        with _BGM_PUSH_IN_FLIGHT_LOCK:
+            if key in _BGM_PUSH_IN_FLIGHT:
+                return
+            _BGM_PUSH_IN_FLIGHT.add(key)
 
         def worker() -> None:
             try:
                 self._push_bangumi_watched_episode(slug, subject_id, target_episode)
             except Exception:
                 return
+            finally:
+                with _BGM_PUSH_IN_FLIGHT_LOCK:
+                    _BGM_PUSH_IN_FLIGHT.discard(key)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1885,8 +1912,8 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{ep_title} - {title} - Anime Vault</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261226-epprogress">
-  <script defer src="/static/app.js?v=20261226-epprogress"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261226-auto85">
+  <script defer src="/static/app.js?v=20261226-auto85"></script>
   <style>
     .playlist-player-shell {{
       width: min(1240px, calc(100% - 32px));

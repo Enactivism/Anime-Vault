@@ -534,6 +534,79 @@ class BangumiRouteTests(unittest.TestCase):
         self.assertIn('data-resume-position="480.000"', player_html)
         self.assertIn('data-resume-duration="1200.000"', player_html)
 
+    def test_progress_at_85_percent_auto_completes_and_pushes_once(self) -> None:
+        save_bangumi_settings(
+            access_token="tok-85",
+            username="demo_user",
+            nickname="演示用户",
+            user_agent="",
+            auto_sync=True,
+        )
+        create_anime(
+            _anime_record(
+                slug="auto-85",
+                title="85自动标记测试",
+                resource_type="playlist",
+                episode_count=2,
+                playlist_episodes=[
+                    {"title": "第1集", "url": "https://cdn.example.test/01.mp4"},
+                    {"title": "第2集", "url": "https://cdn.example.test/02.mp4"},
+                ],
+                bangumi_subject_id=400602,
+            )
+        )
+
+        # Below 85%: not completed, no Bangumi push.
+        status, _ = self._request(
+            "POST",
+            "/anime/auto-85/episodes/progress",
+            body=b"episode_number=2&position_seconds=840&duration_seconds=1000&watched_seconds=10&completed=0",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 204)
+        from anime_vault.repository import load_episode_progress
+
+        self.assertFalse(load_episode_progress("auto-85")[2]["completed"])
+        self.assertIsNone(load_bangumi_subject_state("auto-85"))
+
+        # Seeking/playing to 85%: auto-completed and pushed to Bangumi even with completed=0.
+        pushed = threading.Event()
+        from anime_vault import repository as repo_module
+
+        real_save_state = repo_module.save_bangumi_subject_state
+
+        def tracked_save(slug: str, state: dict[str, object]) -> None:
+            real_save_state(slug, state)
+            if slug == "auto-85":
+                pushed.set()
+
+        with patch("anime_vault.server.save_bangumi_subject_state", side_effect=tracked_save):
+            status, _ = self._request(
+                "POST",
+                "/anime/auto-85/episodes/progress",
+                body=b"episode_number=2&position_seconds=850&duration_seconds=1000&watched_seconds=10&completed=0",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(status, 204)
+            self.assertTrue(pushed.wait(timeout=3), "Bangumi 85% auto-push did not finish")
+
+        prog = load_episode_progress("auto-85")[2]
+        self.assertTrue(prog["completed"])
+        self.assertEqual(prog["position_seconds"], 850.0)
+        self.assertIn(("set_episode_status", 1002, 2), self.fake_client.calls)
+
+        # Repeated 90% update skips duplicate Bangumi API call because cached state says watched.
+        calls_before = len([c for c in self.fake_client.calls if c[0] == "set_episode_status"])
+        status, _ = self._request(
+            "POST",
+            "/anime/auto-85/episodes/progress",
+            body=b"episode_number=2&position_seconds=900&duration_seconds=1000&watched_seconds=20&completed=1",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 204)
+        calls_after = len([c for c in self.fake_client.calls if c[0] == "set_episode_status"])
+        self.assertEqual(calls_before, calls_after)
+
     def test_bangumi_api_requires_unlock_when_password_configured(self) -> None:
         save_access_password("secret-pass")
         status, _ = self._request("GET", "/api/bangumi/settings")
