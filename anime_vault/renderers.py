@@ -696,6 +696,17 @@ def render_bangumi_section(
             <input class="bangumi-input bangumi-input--ep" type="number" min="1" step="1" value="{default_ep}" data-bangumi-ep-input aria-label="集数编号">
             <button class="backup-button" type="button" data-bangumi-mark-one>标记已看</button>
             <button class="backup-button backup-button--secondary" type="button" data-bangumi-mark-upto>看到本集</button>
+            <button class="backup-button backup-button--secondary" type="button" data-bangumi-mark-all>全集已看</button>
+          </div>
+        </div>
+        <div class="bangumi-inline-field bangumi-mark-group">
+          <span>区间批量</span>
+          <div class="bangumi-mark-controls">
+            <input class="bangumi-input bangumi-input--ep" type="number" min="1" step="1" value="1" data-bangumi-range-start aria-label="起始集数">
+            <span class="bangumi-range-sep">~</span>
+            <input class="bangumi-input bangumi-input--ep" type="number" min="1" step="1" value="{episode_total if episode_total > 0 else default_ep}" data-bangumi-range-end aria-label="结束集数">
+            <button class="backup-button" type="button" data-bangumi-mark-range>批量已看</button>
+            <button class="backup-button backup-button--danger" type="button" data-bangumi-unmark-range>取消已看</button>
           </div>
         </div>
       </div>
@@ -709,6 +720,17 @@ def render_episode_section(
     bangumi_state: dict[str, Any] | None = None,
 ) -> str:
     mode = playback_mode(anime)
+    has_synced_bgm = bool(
+        bangumi_state
+        and int(bangumi_state.get("subject_id", 0) or 0) == int(anime.get("bangumi_subject_id", 0) or 0)
+        and int(bangumi_state.get("subject_id", 0) or 0) > 0
+        and float(bangumi_state.get("synced_at", 0.0) or 0.0) > 0
+        and bool(bangumi_state.get("episodes"))
+        and (
+            int(bangumi_state.get("collection_type", 0) or 0) > 0
+            or int(bangumi_state.get("ep_status", 0) or 0) > 0
+        )
+    )
     bgm_watched = (
         watched_episode_numbers(bangumi_state.get("episodes", []))
         if bangumi_state
@@ -733,7 +755,11 @@ def render_episode_section(
 
     selected_title = f"第 {last_played} 集" if last_played > 0 else "选择剧集开始播放"
     episodes_container_class = "episodes-grid"
-    progress_by_episode = load_episode_progress(str(anime["slug"])) if mode == "local" else {}
+    progress_by_episode = (
+        load_episode_progress(str(anime["slug"]))
+        if (mode == "local" or anime.get("resource_type") == "playlist")
+        else {}
+    )
     if count <= 0:
         empty_text = "本地目录中没有找到支持的视频文件" if mode == "local" else "尚未配置剧集"
         episodes = f'<p class="episodes-empty">{empty_text}</p>'
@@ -785,13 +811,25 @@ def render_episode_section(
                     if local_episode_number in bgm_watched
                     else ""
                 )
+                if completed or local_episode_number in bgm_watched:
+                    ep_progress_pct = 100
+                    progress_state_class = " episode-card--watched"
+                elif duration_seconds > 0 and position_seconds > 0:
+                    ep_progress_pct = max(1, min(99, round((position_seconds / duration_seconds) * 100)))
+                    progress_state_class = " episode-card--in-progress"
+                elif not has_synced_bgm and last_played > 0 and global_episode_number < last_played:
+                    ep_progress_pct = 100
+                    progress_state_class = " episode-card--watched"
+                else:
+                    ep_progress_pct = 0
+                    progress_state_class = " episode-card--unwatched"
                 try:
                     relative_title = file_path.relative_to(base_dir).as_posix()
                 except ValueError:
                     relative_title = file_path.name
                 group["items"].append(
                     """
-                    <a class="episode-card{active}" href="{episode_url}" title="{relative_title}" data-local-episode data-episode-number="{episode}" data-bgm-episode="{local_episode}" data-episode-title="{title}" data-progress-position="{position}" data-progress-duration="{duration}" data-progress-completed="{completed}">
+                    <a class="episode-card{active}{progress_class}" style="--ep-progress: {ep_pct}%;" href="{episode_url}" title="{relative_title}" data-local-episode data-episode-number="{episode}" data-bgm-episode="{local_episode}" data-episode-title="{title}" data-progress-position="{position}" data-progress-duration="{duration}" data-progress-completed="{completed}">
                       <span class="episode-card__roman">{local_episode}</span>
                       <span class="episode-card__label">{label}</span>
                       <span class="episode-card__title">{episode_name}</span>
@@ -801,6 +839,8 @@ def render_episode_section(
                     </a>
                     """.strip().format(
                         active=active,
+                        progress_class=progress_state_class,
+                        ep_pct=ep_progress_pct,
                         episode_url=html.escape(
                             f"/anime/{quote(str(anime['slug']))}/local-episode/{global_episode_number}",
                             quote=True,
@@ -854,27 +894,61 @@ def render_episode_section(
                 else ""
             )
             display_ep = display_episode_number(anime, episode_number)
+            ep_progress = progress_by_episode.get(episode_number, {})
+            position_seconds = float(ep_progress.get("position_seconds", 0.0))
+            duration_seconds = float(ep_progress.get("duration_seconds", 0.0))
+            completed = bool(ep_progress.get("completed", False))
+            if completed:
+                progress_text = "已看完"
+            elif position_seconds > 0:
+                progress_text = f"看到 {format_progress_time(position_seconds)}"
+            else:
+                progress_text = ""
+            progress_markup = (
+                f'<span class="episode-card__progress" data-progress-label>{html.escape(progress_text)}</span>'
+                if progress_text
+                else '<span class="episode-card__progress" data-progress-label hidden></span>'
+            )
             bgm_badge = (
                 '<span class="episode-card__bgm-badge" data-bgm-watched-badge>BGM 已看</span>'
                 if display_ep in bgm_watched
                 else ""
             )
+            if completed or display_ep in bgm_watched:
+                ep_progress_pct = 100
+                progress_state_class = " episode-card--watched"
+            elif duration_seconds > 0 and position_seconds > 0:
+                ep_progress_pct = max(1, min(99, round((position_seconds / duration_seconds) * 100)))
+                progress_state_class = " episode-card--in-progress"
+            elif not has_synced_bgm and last_played > 0 and episode_number < last_played:
+                ep_progress_pct = 100
+                progress_state_class = " episode-card--watched"
+            else:
+                ep_progress_pct = 0
+                progress_state_class = " episode-card--unwatched"
             episode_items.append(
                 """
-                <a class="episode-card{active}" href="/anime/{slug}/episode/{episode}" target="_blank" rel="noreferrer noopener" title="{title}" data-episode-number="{display_episode}" data-bgm-episode="{display_episode}">
+                <a class="episode-card{active}{progress_class}" style="--ep-progress: {ep_pct}%;" href="/anime/{slug}/episode/{episode}" target="_blank" rel="noreferrer noopener" title="{title}" data-episode-number="{episode}" data-bgm-episode="{display_episode}" data-progress-position="{position}" data-progress-duration="{duration}" data-progress-completed="{completed}">
                   <span class="episode-card__roman">{display_episode}</span>
                   <span class="episode-card__label">第 {display_episode} 集</span>
                   {title_markup}
+                  {progress_markup}
                   {bgm_badge}
                 </a>
                 """.strip().format(
                     active=active,
+                    progress_class=progress_state_class,
+                    ep_pct=ep_progress_pct,
                     slug=quote(anime["slug"]),
                     episode=episode_number,
                     display_episode=display_ep,
                     title=html.escape(episode_title, quote=True),
                     title_markup=title_markup,
+                    progress_markup=progress_markup,
                     bgm_badge=bgm_badge,
+                    position=html.escape(f"{position_seconds:.3f}", quote=True),
+                    duration=html.escape(f"{duration_seconds:.3f}", quote=True),
+                    completed="1" if completed else "0",
                 )
             )
         episodes = "\n".join(episode_items)
@@ -970,8 +1044,44 @@ def render_episode_section(
         </div>
       </form>
     """
+    encoded_slug = quote(str(anime["slug"]), safe="")
+    has_bangumi = int(anime.get("bangumi_subject_id", 0) or 0) > 0
+    is_playlist_mode = anime.get("resource_type") == "playlist"
+    can_batch_mark = count > 0 and (mode == "local" or is_playlist_mode or has_bangumi)
+    batch_toggle_button = (
+        '<button class="episodes-panel__config-toggle" type="button" data-batch-mode-toggle aria-pressed="false">批量标记</button>'
+        if can_batch_mark
+        else ""
+    )
+    batch_toolbar = (
+        f"""
+      <div class="episodes-batch-bar" data-batch-toolbar hidden>
+        <div class="episodes-batch-bar__info">
+          <strong>已选 <span data-batch-count>0</span> 集</strong>
+          <small>点击剧集勾选，按住 Shift 可连续选区</small>
+        </div>
+        <div class="episodes-batch-bar__actions">
+          <button class="backup-button backup-button--secondary" type="button" data-batch-select-all>全选</button>
+          <button class="backup-button backup-button--secondary" type="button" data-batch-select-unwatched>选未看</button>
+          <button class="backup-button backup-button--secondary" type="button" data-batch-select-clear>清空</button>
+          <button class="backup-button backup-button--success" type="button" data-batch-mark-watched disabled>标记已看</button>
+          <button class="backup-button backup-button--danger" type="button" data-batch-mark-unwatched disabled>取消已看</button>
+          <button class="backup-button backup-button--secondary" type="button" data-batch-exit>退出</button>
+        </div>
+        <p class="backup-message episodes-batch-bar__message" data-batch-message role="status" aria-live="polite" hidden></p>
+      </div>
+        """.strip()
+        if can_batch_mark
+        else ""
+    )
+    local_batch_attr = (
+        f' data-local-batch-url="/anime/{encoded_slug}/episodes/batch-watched"'
+        if (mode == "local" or is_playlist_mode)
+        else ""
+    )
+    bgm_batch_attr = f' data-bgm-batch-url="/anime/{encoded_slug}/bangumi/episode"' if has_bangumi else ""
     return f"""
-    <section class="episodes-panel" data-episodes-panel>
+    <section class="episodes-panel" data-episodes-panel data-playback-mode="{mode}"{local_batch_attr}{bgm_batch_attr}>
       <div class="episodes-panel__head">
         <div class="episodes-panel__title">
           <p class="episodes-panel__eyebrow">Episodes</p>
@@ -981,9 +1091,13 @@ def render_episode_section(
           <span class="episodes-panel__status-label">上一次播放</span>
           <span class="episodes-panel__status-value" data-last-played-value>{last_label}</span>
         </div>
-        {config_button}
+        <div class="episodes-panel__head-actions">
+          {batch_toggle_button}
+          {config_button}
+        </div>
       </div>
       {config_form}
+      {batch_toolbar}
       {local_player}
       <div class="{episodes_container_class}">
         {episodes}

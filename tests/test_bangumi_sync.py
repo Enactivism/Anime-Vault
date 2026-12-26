@@ -377,6 +377,163 @@ class BangumiRouteTests(unittest.TestCase):
         self.assertEqual(load_bangumi_subject_state("auto-push")["ep_status"], 2)
         self.assertIn(("set_episode_status", 1002, 2), self.fake_client.calls)
 
+    def test_batch_mark_selected_range_all_and_local(self) -> None:
+        media_root = Path(self.temp_dir.name) / "media-batch"
+        anime_dir = media_root / "batch-show"
+        anime_dir.mkdir(parents=True)
+        for idx in range(1, 4):
+            (anime_dir / f"0{idx}.mp4").write_bytes(b"0" * 64)
+        save_media_library_paths([str(media_root)])
+        save_bangumi_settings(
+            access_token="tok-batch",
+            username="demo_user",
+            nickname="演示用户",
+            user_agent="",
+            auto_sync=True,
+        )
+        create_anime(
+            _anime_record(
+                slug="batch-show",
+                title="批量测试番剧",
+                playback_mode="local",
+                local_media_dir=str(anime_dir),
+                episode_count=3,
+                bangumi_subject_id=400602,
+            )
+        )
+
+        # Detail page renders batch mode toggle and toolbar.
+        status, detail_bytes = self._request("GET", "/anime/batch-show")
+        self.assertEqual(status, 200)
+        detail_html = detail_bytes.decode("utf-8")
+        self.assertIn("data-batch-mode-toggle", detail_html)
+        self.assertIn("data-batch-toolbar", detail_html)
+        self.assertIn("data-bangumi-mark-all", detail_html)
+        self.assertIn("data-bangumi-mark-range", detail_html)
+
+        # Selected mode marks arbitrary episodes [2, 3].
+        status, sel_res = self._post_json(
+            "/anime/batch-show/bangumi/episode",
+            {"mode": "selected", "episode_numbers": [2, 3], "status": 2},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(sel_res["updated_count"], 2)
+        self.assertEqual(sel_res["state"]["watched_episodes"], [1, 2, 3])
+        # All main episodes watched promotes collection status to 看过 (2).
+        self.assertEqual(sel_res["state"]["collection_type"], 2)
+
+        # Range mode unmarks episodes 2~3 back to unwatched (status=0).
+        status, range_unmark = self._post_json(
+            "/anime/batch-show/bangumi/episode",
+            {"mode": "range", "start_episode": 3, "end_episode": 2, "status": 0},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(range_unmark["updated_count"], 2)
+        self.assertEqual(range_unmark["state"]["watched_episodes"], [1])
+
+        # All mode marks every episode watched.
+        status, all_res = self._post_json(
+            "/anime/batch-show/bangumi/episode",
+            {"mode": "all", "status": 2},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(all_res["updated_count"], 3)
+        self.assertEqual(all_res["state"]["watched_episodes"], [1, 2, 3])
+
+        # Local batch-watched endpoint marks completed and uncompleted cleanly.
+        status, local_res = self._post_json(
+            "/anime/batch-show/episodes/batch-watched",
+            {"episode_numbers": [1, 3], "completed": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(local_res["episode_numbers"], [1, 3])
+        self.assertEqual(get_anime("batch-show")["last_played_episode"], 3)
+
+        status, local_unmark = self._post_json(
+            "/anime/batch-show/episodes/batch-watched",
+            {"episode_numbers": [1], "completed": False},
+        )
+        self.assertEqual(status, 200)
+        from anime_vault.repository import load_episode_progress
+
+        prog = load_episode_progress("batch-show")
+        self.assertFalse(prog[1]["completed"])
+        self.assertTrue(prog[3]["completed"])
+
+    def test_episode_card_progress_bar_states(self) -> None:
+        create_anime(
+            _anime_record(
+                slug="online-bar",
+                title="进度条测试",
+                episode_count=4,
+                last_played_episode=3,
+            )
+        )
+        status, html_bytes = self._request("GET", "/anime/online-bar")
+        self.assertEqual(status, 200)
+        page = html_bytes.decode("utf-8")
+        # Episodes 1 and 2 are before last_played (3) -> fully dark watched.
+        self.assertIn('episode-card episode-card--watched" style="--ep-progress: 100%;"', page)
+        self.assertIn('episode-card episode-card--active episode-card--unwatched" style="--ep-progress: 0%;"', page)
+        self.assertEqual(page.count("--ep-progress: 100%;"), 2)
+
+        # Local partial playback renders left-dim / right-bright in-progress state.
+        media_root = Path(self.temp_dir.name) / "media-bar"
+        anime_dir = media_root / "bar-local"
+        anime_dir.mkdir(parents=True)
+        (anime_dir / "01.mp4").write_bytes(b"0" * 64)
+        (anime_dir / "02.mp4").write_bytes(b"0" * 64)
+        save_media_library_paths([str(media_root)])
+        create_anime(
+            _anime_record(
+                slug="bar-local",
+                title="本地进度条测试",
+                playback_mode="local",
+                local_media_dir=str(anime_dir),
+                episode_count=2,
+            )
+        )
+        from anime_vault.repository import save_episode_progress
+
+        save_episode_progress("bar-local", 1, position_seconds=300, duration_seconds=600, completed=False)
+        status, local_bytes = self._request("GET", "/anime/bar-local")
+        self.assertEqual(status, 200)
+        local_html = local_bytes.decode("utf-8")
+        self.assertIn('episode-card--in-progress" style="--ep-progress: 50%;"', local_html)
+
+        # Playlist (M3U8) mode also saves/renders per-episode progress bar in SQLite.
+        create_anime(
+            _anime_record(
+                slug="bar-playlist",
+                title="播放列表进度测试",
+                resource_type="playlist",
+                episode_count=2,
+                playlist_episodes=[
+                    {"title": "第1集", "url": "https://cdn.example.test/01.mp4"},
+                    {"title": "第2集", "url": "https://cdn.example.test/02.mp4"},
+                ],
+            )
+        )
+        status, _ = self._request(
+            "POST",
+            "/anime/bar-playlist/episodes/progress",
+            body=b"episode_number=2&position_seconds=480&duration_seconds=1200&watched_seconds=120&completed=0",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 204)
+        status, pl_detail = self._request("GET", "/anime/bar-playlist")
+        self.assertEqual(status, 200)
+        pl_html = pl_detail.decode("utf-8")
+        self.assertIn('episode-card--in-progress" style="--ep-progress: 40%;"', pl_html)
+        self.assertIn("看到 08:00", pl_html)
+        self.assertIn("data-local-batch-url=", pl_html)
+        status, pl_player = self._request("GET", "/anime/bar-playlist/episode/2")
+        self.assertEqual(status, 200)
+        player_html = pl_player.decode("utf-8")
+        self.assertIn('data-progress-url="/anime/bar-playlist/episodes/progress"', player_html)
+        self.assertIn('data-resume-position="480.000"', player_html)
+        self.assertIn('data-resume-duration="1200.000"', player_html)
+
     def test_bangumi_api_requires_unlock_when_password_configured(self) -> None:
         save_access_password("secret-pass")
         status, _ = self._request("GET", "/api/bangumi/settings")

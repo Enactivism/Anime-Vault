@@ -704,6 +704,51 @@ def save_episode_progress(
     load_catalog.cache_clear()
 
 
+def batch_set_episode_completed(
+    slug: str,
+    episode_numbers: list[int],
+    completed: bool,
+) -> None:
+    """Batch mark local episode numbers as completed or uncompleted."""
+    clean_numbers = sorted({int(num) for num in episode_numbers if int(num) > 0})
+    if not clean_numbers:
+        return
+    now = time.time()
+    with sqlite3.connect(DB_PATH) as connection:
+        if completed:
+            connection.executemany(
+                """
+                INSERT INTO episode_playback_progress (
+                    slug, episode_number, position_seconds, duration_seconds, completed, updated_at
+                ) VALUES (?, ?, 0, 0, 1, ?)
+                ON CONFLICT(slug, episode_number) DO UPDATE SET
+                    completed = 1,
+                    position_seconds = CASE
+                        WHEN episode_playback_progress.duration_seconds > 0
+                        THEN episode_playback_progress.duration_seconds
+                        ELSE episode_playback_progress.position_seconds
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                [(slug, ep_num, now) for ep_num in clean_numbers],
+            )
+            connection.execute(
+                "UPDATE anime SET last_played_episode = ? WHERE slug = ?",
+                (clean_numbers[-1], slug),
+            )
+        else:
+            connection.executemany(
+                """
+                UPDATE episode_playback_progress
+                SET completed = 0, position_seconds = 0, updated_at = ?
+                WHERE slug = ? AND episode_number = ?
+                """,
+                [(now, slug, ep_num) for ep_num in clean_numbers],
+            )
+        connection.commit()
+    load_catalog.cache_clear()
+
+
 def load_bangumi_settings() -> dict[str, Any]:
     with sqlite3.connect(DB_PATH) as connection:
         connection.row_factory = sqlite3.Row

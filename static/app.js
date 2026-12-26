@@ -558,6 +558,14 @@ if (bangumiDetailPanel instanceof HTMLElement) {
     return data;
   };
 
+  const applyCardProgressState = (card, pct) => {
+    const safePct = Math.max(0, Math.min(100, Math.round(pct)));
+    card.style.setProperty("--ep-progress", `${safePct}%`);
+    card.classList.toggle("episode-card--watched", safePct >= 100);
+    card.classList.toggle("episode-card--in-progress", safePct > 0 && safePct < 100);
+    card.classList.toggle("episode-card--unwatched", safePct <= 0);
+  };
+
   const applyEpisodeBadges = (watchedList) => {
     const watchedSet = new Set((watchedList || []).map((n) => Number(n)));
     document.querySelectorAll(".episode-card").forEach((card) => {
@@ -572,8 +580,21 @@ if (bangumiDetailPanel instanceof HTMLElement) {
           badge.textContent = "BGM 已看";
           card.appendChild(badge);
         }
-      } else if (existing) {
-        existing.remove();
+        applyCardProgressState(card, 100);
+      } else {
+        if (existing) {
+          existing.remove();
+        }
+        const localCompleted = card.getAttribute("data-progress-completed") === "1";
+        const pos = Number(card.getAttribute("data-progress-position") || 0);
+        const dur = Number(card.getAttribute("data-progress-duration") || 0);
+        if (localCompleted) {
+          applyCardProgressState(card, 100);
+        } else if (dur > 0 && pos > 0) {
+          applyCardProgressState(card, Math.max(1, Math.min(99, (pos / dur) * 100)));
+        } else {
+          applyCardProgressState(card, 0);
+        }
       }
     });
   };
@@ -781,6 +802,75 @@ if (bangumiDetailPanel instanceof HTMLElement) {
   bangumiDetailPanel.querySelector("[data-bangumi-mark-upto]")?.addEventListener("click", () => {
     void markEpisode("upto");
   });
+
+  const runBatchAction = async (payload, pendingText, successText) => {
+    setPanelBusy(true);
+    setStateBadge("批量同步中", "checking");
+    setMessage(pendingText, "pending");
+    try {
+      const data = await requestJson(episodeUrl, payload);
+      applyState(data.state);
+      if (data.state.collection_type === 2 && statusSelect instanceof HTMLSelectElement) {
+        statusSelect.value = "2";
+      }
+      setMessage(
+        `${successText}（共 ${data.updated_count ?? data.state.ep_status} 集）`,
+        "success",
+      );
+      return data;
+    } catch (error) {
+      setStateBadge("失败", "error");
+      setMessage(error.message || "批量更新失败，请重试。", "error");
+      return null;
+    } finally {
+      setPanelBusy(false);
+    }
+  };
+
+  bangumiDetailPanel.querySelector("[data-bangumi-mark-all]")?.addEventListener("click", () => {
+    if (!window.confirm("确定将该番剧在 Bangumi 上的全部正篇剧集标记为“已看”吗？")) {
+      return;
+    }
+    void runBatchAction(
+      { mode: "all", status: 2 },
+      "正在将全部正篇剧集标记为“已看”…",
+      "已将全集同步为已看",
+    );
+  });
+
+  const rangeStartInput = bangumiDetailPanel.querySelector("[data-bangumi-range-start]");
+  const rangeEndInput = bangumiDetailPanel.querySelector("[data-bangumi-range-end]");
+  const submitRange = (statusCode) => {
+    if (!(rangeStartInput instanceof HTMLInputElement) || !(rangeEndInput instanceof HTMLInputElement)) {
+      return;
+    }
+    const startEp = Number.parseInt(rangeStartInput.value, 10);
+    const endEp = Number.parseInt(rangeEndInput.value, 10);
+    if (!Number.isFinite(startEp) || !Number.isFinite(endEp) || startEp <= 0 || endEp <= 0) {
+      setMessage("请输入大于 0 的起始和结束集数。", "warning");
+      return;
+    }
+    const lo = Math.min(startEp, endEp);
+    const hi = Math.max(startEp, endEp);
+    void runBatchAction(
+      { mode: "range", start_episode: lo, end_episode: hi, status: statusCode },
+      statusCode === 2
+        ? `正在将第 ${lo}~${hi} 集标记为“已看”…`
+        : `正在取消第 ${lo}~${hi} 集的已看状态…`,
+      statusCode === 2
+        ? `已将第 ${lo}~${hi} 集同步为已看`
+        : `已取消第 ${lo}~${hi} 集的已看状态`,
+    );
+  };
+
+  bangumiDetailPanel.querySelector("[data-bangumi-mark-range]")?.addEventListener("click", () => {
+    submitRange(2);
+  });
+  bangumiDetailPanel.querySelector("[data-bangumi-unmark-range]")?.addEventListener("click", () => {
+    submitRange(0);
+  });
+
+  window.__animeVaultBangumiApplyState = applyState;
 }
 
 document.querySelectorAll("[data-delete-form]").forEach((form) => {
@@ -979,6 +1069,233 @@ if (episodesPanel instanceof HTMLElement) {
     configToggle.addEventListener("click", () => {
       syncConfigState(configForm.hidden);
     });
+  }
+
+  const batchToggle = episodesPanel.querySelector("[data-batch-mode-toggle]");
+  const batchToolbar = episodesPanel.querySelector("[data-batch-toolbar]");
+  const batchCount = episodesPanel.querySelector("[data-batch-count]");
+  const batchMessage = episodesPanel.querySelector("[data-batch-message]");
+  const batchMarkBtn = episodesPanel.querySelector("[data-batch-mark-watched]");
+  const batchUnmarkBtn = episodesPanel.querySelector("[data-batch-mark-unwatched]");
+  const localBatchUrl = episodesPanel.dataset.localBatchUrl || "";
+  const bgmBatchUrl = episodesPanel.dataset.bgmBatchUrl || "";
+  const episodeCards = Array.from(episodesPanel.querySelectorAll(".episode-card"));
+
+  if (batchToggle instanceof HTMLButtonElement && batchToolbar instanceof HTMLElement && episodeCards.length) {
+    let batchActive = false;
+    let lastClickedIndex = -1;
+    const selectedCards = new Set();
+
+    const setBatchMsg = (text, state = "info") => {
+      if (!(batchMessage instanceof HTMLElement)) return;
+      batchMessage.hidden = !text;
+      batchMessage.textContent = text;
+      batchMessage.dataset.state = state;
+    };
+
+    const updateBatchUI = () => {
+      const count = selectedCards.size;
+      if (batchCount instanceof HTMLElement) {
+        batchCount.textContent = String(count);
+      }
+      if (batchMarkBtn instanceof HTMLButtonElement) {
+        batchMarkBtn.disabled = count === 0;
+      }
+      if (batchUnmarkBtn instanceof HTMLButtonElement) {
+        batchUnmarkBtn.disabled = count === 0;
+      }
+      episodeCards.forEach((card) => {
+        card.classList.toggle("episode-card--selected", selectedCards.has(card));
+      });
+    };
+
+    const setBatchMode = (open) => {
+      batchActive = open;
+      episodesPanel.classList.toggle("episodes-panel--batch-mode", open);
+      batchToolbar.hidden = !open;
+      batchToggle.setAttribute("aria-pressed", open ? "true" : "false");
+      batchToggle.classList.toggle("is-active", open);
+      if (!open) {
+        selectedCards.clear();
+        lastClickedIndex = -1;
+        setBatchMsg("");
+        updateBatchUI();
+      } else {
+        updateBatchUI();
+      }
+    };
+
+    const setBatchBusy = (busy) => {
+      batchToolbar.querySelectorAll("button").forEach((btn) => {
+        if (btn instanceof HTMLButtonElement) {
+          btn.disabled = busy;
+        }
+      });
+      if (!busy) {
+        updateBatchUI();
+      }
+    };
+
+    batchToggle.addEventListener("click", () => setBatchMode(!batchActive));
+    episodesPanel.querySelector("[data-batch-exit]")?.addEventListener("click", () => setBatchMode(false));
+
+    episodesPanel.querySelector("[data-batch-select-all]")?.addEventListener("click", () => {
+      episodeCards.forEach((card) => selectedCards.add(card));
+      updateBatchUI();
+    });
+
+    episodesPanel.querySelector("[data-batch-select-clear]")?.addEventListener("click", () => {
+      selectedCards.clear();
+      lastClickedIndex = -1;
+      updateBatchUI();
+    });
+
+    episodesPanel.querySelector("[data-batch-select-unwatched]")?.addEventListener("click", () => {
+      selectedCards.clear();
+      episodeCards.forEach((card) => {
+        const bgmWatched = card.querySelector("[data-bgm-watched-badge]") !== null;
+        const localWatched = card.getAttribute("data-progress-completed") === "1";
+        const isWatched = bgmBatchUrl ? bgmWatched : (localWatched || card.classList.contains("episode-card--watched"));
+        if (!isWatched) {
+          selectedCards.add(card);
+        }
+      });
+      updateBatchUI();
+      setBatchMsg(
+        selectedCards.size > 0
+          ? `已选中 ${selectedCards.size} 集未看剧集。`
+          : "当前没有未看剧集。",
+        "info",
+      );
+    });
+
+    // Capture-phase click intercepts playback/navigation while in batch mode.
+    episodesPanel.addEventListener(
+      "click",
+      (event) => {
+        if (!batchActive) return;
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        const card = target.closest(".episode-card");
+        if (!(card instanceof HTMLElement) || !episodesPanel.contains(card)) return;
+        event.preventDefault();
+        event.stopPropagation();
+
+        const index = episodeCards.indexOf(card);
+        if (event.shiftKey && lastClickedIndex >= 0 && index >= 0) {
+          const lo = Math.min(lastClickedIndex, index);
+          const hi = Math.max(lastClickedIndex, index);
+          const shouldSelect = !selectedCards.has(card);
+          for (let i = lo; i <= hi; i += 1) {
+            if (shouldSelect) {
+              selectedCards.add(episodeCards[i]);
+            } else {
+              selectedCards.delete(episodeCards[i]);
+            }
+          }
+        } else if (selectedCards.has(card)) {
+          selectedCards.delete(card);
+        } else {
+          selectedCards.add(card);
+        }
+        lastClickedIndex = index;
+        updateBatchUI();
+      },
+      { capture: true },
+    );
+
+    const submitBatch = async (watched) => {
+      const cards = Array.from(selectedCards);
+      if (!cards.length) return;
+      const localNumbers = cards
+        .map((card) => Number.parseInt(card.getAttribute("data-episode-number") || "0", 10))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const bgmNumbers = cards
+        .map((card) => Number.parseInt(card.getAttribute("data-bgm-episode") || card.getAttribute("data-episode-number") || "0", 10))
+        .filter((n) => Number.isFinite(n) && n > 0);
+
+      setBatchBusy(true);
+      setBatchMsg(
+        watched
+          ? `正在批量标记 ${cards.length} 集为已看…`
+          : `正在批量取消 ${cards.length} 集的已看状态…`,
+        "pending",
+      );
+      const notes = [];
+      const errors = [];
+
+      if (localBatchUrl && localNumbers.length) {
+        try {
+          const resp = await fetch(localBatchUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ episode_numbers: localNumbers, completed: watched }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.error || `本地进度更新失败（HTTP ${resp.status}）`);
+          }
+          cards.forEach((card) => {
+            card.setAttribute("data-progress-completed", watched ? "1" : "0");
+            const label = card.querySelector("[data-progress-label]");
+            if (label instanceof HTMLElement) {
+              label.textContent = watched ? "已看完" : "";
+              label.hidden = !watched;
+            }
+            const hasBgm = card.querySelector("[data-bgm-watched-badge]") !== null;
+            const pct = watched || hasBgm ? 100 : 0;
+            card.style.setProperty("--ep-progress", `${pct}%`);
+            card.classList.toggle("episode-card--watched", pct >= 100);
+            card.classList.toggle("episode-card--in-progress", false);
+            card.classList.toggle("episode-card--unwatched", pct <= 0);
+          });
+          notes.push(`本地 ${data.episode_numbers.length} 集`);
+        } catch (error) {
+          errors.push(error.message || "本地进度更新失败");
+        }
+      }
+
+      if (bgmBatchUrl && bgmNumbers.length) {
+        try {
+          const resp = await fetch(bgmBatchUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              mode: "selected",
+              episode_numbers: bgmNumbers,
+              status: watched ? 2 : 0,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.error || `Bangumi 同步失败（HTTP ${resp.status}）`);
+          }
+          if (typeof window.__animeVaultBangumiApplyState === "function") {
+            window.__animeVaultBangumiApplyState(data.state);
+          }
+          notes.push(`Bangumi ${data.updated_count ?? bgmNumbers.length} 集`);
+        } catch (error) {
+          errors.push(error.message || "Bangumi 同步失败");
+        }
+      }
+
+      setBatchBusy(false);
+      if (errors.length) {
+        const prefix = notes.length ? `已完成 ${notes.join("、")}，但部分失败：` : "";
+        setBatchMsg(`${prefix}${errors.join("；")}`, "error");
+        return;
+      }
+      setBatchMsg(
+        `${watched ? "已标记已看" : "已取消已看"}：${notes.join("、")}。`,
+        "success",
+      );
+      selectedCards.clear();
+      lastClickedIndex = -1;
+      updateBatchUI();
+    };
+
+    batchMarkBtn?.addEventListener("click", () => void submitBatch(true));
+    batchUnmarkBtn?.addEventListener("click", () => void submitBatch(false));
   }
 }
 
@@ -1300,6 +1617,17 @@ if (localPlayer instanceof HTMLElement) {
         progressLabel.textContent = labelText;
         progressLabel.hidden = !labelText;
       }
+      const hasBgm = link.querySelector("[data-bgm-watched-badge]") !== null;
+      let pct = 0;
+      if (completed || hasBgm) {
+        pct = 100;
+      } else if (duration > 0 && position > 0) {
+        pct = Math.max(1, Math.min(99, Math.round((position / duration) * 100)));
+      }
+      link.style.setProperty("--ep-progress", `${pct}%`);
+      link.classList.toggle("episode-card--watched", pct >= 100);
+      link.classList.toggle("episode-card--in-progress", pct > 0 && pct < 100);
+      link.classList.toggle("episode-card--unwatched", pct <= 0);
     };
 
     const syncEpisodeButtons = () => {
@@ -1397,8 +1725,14 @@ if (localPlayer instanceof HTMLElement) {
     };
 
     const persistProgress = ({ completed = false, immediate = false } = {}) => {
-      if (storageKey) {
-        if (!currentEpisodeLoaded && !completed) {
+      const link = activeEpisodeLink();
+      const episodeNumber = link
+        ? (link.getAttribute("data-episode-number") || "")
+        : (localPlayer.dataset.episodeNumber || "");
+
+      // Fallback to localStorage only when no backend progress URL is configured.
+      if (!progressUrl) {
+        if (!storageKey || (!currentEpisodeLoaded && !completed)) {
           return;
         }
         try {
@@ -1413,21 +1747,28 @@ if (localPlayer instanceof HTMLElement) {
         return;
       }
 
-      const link = activeEpisodeLink();
-      if (!link || !progressUrl) {
+      if (!episodeNumber) {
         return;
       }
       if (!currentEpisodeLoaded && !completed) {
         return;
       }
 
-      const episodeNumber = link.getAttribute("data-episode-number") || "";
-      if (!episodeNumber) {
-        return;
-      }
-
       const progress = normalizedProgress(completed);
-      writeLinkProgress(link, progress.position, progress.duration, progress.completed);
+      if (link) {
+        writeLinkProgress(link, progress.position, progress.duration, progress.completed);
+      }
+      if (storageKey) {
+        try {
+          if (progress.completed) {
+            localStorage.removeItem(storageKey);
+          } else if (Number.isFinite(progress.position) && progress.position > 0) {
+            localStorage.setItem(storageKey, String(progress.position));
+          }
+        } catch {
+          // 忽略隐私模式下 localStorage 不可用的情况
+        }
+      }
       window.clearTimeout(saveProgressTimer);
 
       const body = new URLSearchParams({
@@ -1751,14 +2092,21 @@ if (localPlayer instanceof HTMLElement) {
     const initialLink = activeEpisodeLink();
     if (initialLink) {
       pendingResumeTime = resumeTimeFor(initialLink);
-    } else if (storageKey) {
-      try {
-        const savedPosition = Number.parseFloat(localStorage.getItem(storageKey) || "");
-        if (Number.isFinite(savedPosition) && savedPosition > 0) {
-          pendingResumeTime = savedPosition;
+    } else {
+      const serverPos = parseProgressNumber(localPlayer.dataset.resumePosition);
+      const serverDur = parseProgressNumber(localPlayer.dataset.resumeDuration);
+      const serverDone = localPlayer.dataset.resumeCompleted === "1";
+      if (!serverDone && serverPos > 3 && !(serverDur > 0 && serverDur - serverPos <= 5)) {
+        pendingResumeTime = serverPos;
+      } else if (!serverDone && storageKey) {
+        try {
+          const savedPosition = Number.parseFloat(localStorage.getItem(storageKey) || "");
+          if (Number.isFinite(savedPosition) && savedPosition > 3) {
+            pendingResumeTime = savedPosition;
+          }
+        } catch {
+          // 忽略 localStorage 读取异常
         }
-      } catch {
-        // 忽略 localStorage 读取异常
       }
     }
     if (pendingResumeTime !== null && video.readyState >= 1) {

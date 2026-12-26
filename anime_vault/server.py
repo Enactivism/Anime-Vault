@@ -63,6 +63,7 @@ from .renderers import (
 )
 from .repository import (
     anime_exists,
+    batch_set_episode_completed,
     clear_bangumi_settings,
     create_anime,
     delete_anime,
@@ -72,6 +73,7 @@ from .repository import (
     load_bangumi_settings,
     load_bangumi_subject_state,
     load_catalog,
+    load_episode_progress,
     export_catalog_archive,
     export_user_data,
     import_catalog_archive,
@@ -213,6 +215,11 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             slug = route.removeprefix("/anime/").removesuffix("/episodes/progress").strip("/")
             if slug:
                 self.update_episode_progress(slug)
+                return
+        if route.startswith("/anime/") and route.endswith("/episodes/batch-watched"):
+            slug = route.removeprefix("/anime/").removesuffix("/episodes/batch-watched").strip("/")
+            if slug:
+                self.batch_update_local_episodes(slug)
                 return
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
@@ -1134,8 +1141,10 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if anime is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
-        if anime.get("playback_mode") != "local":
-            self.send_error(HTTPStatus.BAD_REQUEST, "Episode progress is only available for local playback")
+        is_local = anime.get("playback_mode") == "local"
+        is_playlist = anime.get("resource_type") == "playlist"
+        if not is_local and not is_playlist:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Episode progress is only available for local or playlist playback")
             return
 
         form_data = self.read_form_data()
@@ -1147,8 +1156,12 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if episode_number <= 0:
             self.send_error(HTTPStatus.BAD_REQUEST, "Invalid episode number")
             return
-        if episode_file_for_number(str(anime.get("local_media_dir", "") or ""), episode_number) is None:
-            self.send_error(HTTPStatus.NOT_FOUND, "Local episode not found")
+        if is_local:
+            if episode_file_for_number(str(anime.get("local_media_dir", "") or ""), episode_number) is None:
+                self.send_error(HTTPStatus.NOT_FOUND, "Local episode not found")
+                return
+        elif episode_number > len(anime.get("playlist_episodes", [])):
+            self.send_error(HTTPStatus.NOT_FOUND, "Playlist episode not found")
             return
 
         try:
@@ -1513,6 +1526,49 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             }
         )
 
+    def batch_update_local_episodes(self, slug: str) -> None:
+        anime = self.get_catalog_entry(slug)
+        if anime is None:
+            self.respond_json({"error": "未找到对应番剧。"}, HTTPStatus.NOT_FOUND)
+            return
+        is_local = anime.get("playback_mode") == "local"
+        is_playlist = anime.get("resource_type") == "playlist"
+        if not is_local and not is_playlist:
+            self.respond_json({"error": "仅本地媒体或播放列表模式支持批量更新本地观看状态。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            body = self._read_json_body()
+            raw_numbers = body.get("episode_numbers", [])
+            if not isinstance(raw_numbers, list):
+                raise ValueError("episode_numbers 必须是整数数组。")
+            episode_numbers = sorted({int(item) for item in raw_numbers if int(item) > 0})
+            if not episode_numbers:
+                raise ValueError("请至少选择一集。")
+            completed = bool(body.get("completed", True))
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "参数无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        total_eps = (
+            len(list_video_files(str(anime.get("local_media_dir", "") or "")))
+            if is_local
+            else len(anime.get("playlist_episodes", []))
+        )
+        valid_numbers = [num for num in episode_numbers if num <= total_eps]
+        if not valid_numbers:
+            self.respond_json({"error": "所选集数超出可用剧集范围。"}, HTTPStatus.BAD_REQUEST)
+            return
+        batch_set_episode_completed(slug, valid_numbers, completed=completed)
+        if completed:
+            record_playback_activity(slug)
+        self.respond_json(
+            {
+                "ok": True,
+                "episode_numbers": valid_numbers,
+                "completed": completed,
+            }
+        )
+
     def update_anime_bangumi_episode(self, slug: str) -> None:
         anime = get_anime(slug)
         if anime is None:
@@ -1524,13 +1580,36 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             return
         try:
             body = self._read_json_body()
-            episode_number = int(body.get("episode_number", 0))
-            if episode_number <= 0:
-                raise ValueError("集数必须为大于 0 的整数。")
             ep_status_type = int(body.get("status", 2))
             if ep_status_type not in (0, 1, 2, 3):
                 raise ValueError("单集状态无效。")
             mode = str(body.get("mode", "single") or "single")
+            if mode not in {"single", "upto", "selected", "range", "all"}:
+                raise ValueError("不支持的标记模式。")
+
+            episode_number = 0
+            selected_numbers: list[int] = []
+            start_episode = 0
+            end_episode = 0
+
+            if mode in {"single", "upto"}:
+                episode_number = int(body.get("episode_number", 0))
+                if episode_number <= 0:
+                    raise ValueError("集数必须为大于 0 的整数。")
+            elif mode == "selected":
+                raw_numbers = body.get("episode_numbers", [])
+                if not isinstance(raw_numbers, list):
+                    raise ValueError("请选择要标记的集数。")
+                selected_numbers = sorted({int(item) for item in raw_numbers if int(item) > 0})
+                if not selected_numbers:
+                    raise ValueError("请至少选择一集。")
+            elif mode == "range":
+                start_episode = int(body.get("start_episode", 0))
+                end_episode = int(body.get("end_episode", 0))
+                if start_episode <= 0 or end_episode <= 0:
+                    raise ValueError("起止集数必须为大于 0 的整数。")
+                if start_episode > end_episode:
+                    start_episode, end_episode = end_episode, start_episode
         except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             self.respond_json({"error": str(exc) or "参数无效"}, HTTPStatus.BAD_REQUEST)
             return
@@ -1544,6 +1623,9 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 state["collection_type"] = 3
 
             episodes = state.get("episodes", [])
+            targets: list[dict[str, Any]] = []
+            latest_ep = 0
+
             if mode == "upto":
                 targets = find_episodes_up_to(episodes, episode_number)
                 if not targets:
@@ -1551,13 +1633,43 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                         f"在 Bangumi 条目 #{subject_id} 中未找到第 1~{episode_number} 集。",
                         status=404,
                     )
-                client.batch_set_episode_status(
-                    subject_id, [int(ep["id"]) for ep in targets], ep_status_type
-                )
-                target_ids = {int(ep["id"]) for ep in targets}
-                for ep in episodes:
-                    if int(ep["id"]) in target_ids:
-                        ep["status"] = ep_status_type
+                latest_ep = episode_number
+            elif mode == "range":
+                targets = [
+                    ep
+                    for ep in find_episodes_up_to(episodes, end_episode)
+                    if float(ep.get("ep") or ep.get("sort") or 0) >= float(start_episode)
+                ]
+                if not targets:
+                    raise BangumiError(
+                        f"在 Bangumi 条目 #{subject_id} 中未找到第 {start_episode}~{end_episode} 集。",
+                        status=404,
+                    )
+                latest_ep = end_episode
+            elif mode == "selected":
+                for num in selected_numbers:
+                    matched = find_episode_by_number(episodes, num)
+                    if matched is not None and matched not in targets:
+                        targets.append(matched)
+                if not targets:
+                    raise BangumiError(
+                        f"在 Bangumi 条目 #{subject_id} 中未找到所选集数。",
+                        status=404,
+                    )
+                latest_ep = max(selected_numbers)
+            elif mode == "all":
+                targets = [ep for ep in episodes if int(ep.get("id", 0) or 0) > 0]
+                if not targets:
+                    raise BangumiError(
+                        f"在 Bangumi 条目 #{subject_id} 中未找到可标记的正篇剧集。",
+                        status=404,
+                    )
+                latest_nums = [
+                    int(float(ep.get("ep") or ep.get("sort") or 0))
+                    for ep in targets
+                    if float(ep.get("ep") or ep.get("sort") or 0) > 0
+                ]
+                latest_ep = max(latest_nums) if latest_nums else 0
             else:
                 target = find_episode_by_number(episodes, episode_number)
                 if target is None:
@@ -1567,12 +1679,30 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                     )
                 client.set_episode_status(int(target["id"]), ep_status_type)
                 target["status"] = ep_status_type
+                latest_ep = episode_number
+
+            if mode != "single":
+                target_ids = [int(ep["id"]) for ep in targets]
+                client.batch_set_episode_status(subject_id, target_ids, ep_status_type)
+                target_id_set = set(target_ids)
+                for ep in episodes:
+                    if int(ep["id"]) in target_id_set:
+                        ep["status"] = ep_status_type
 
             state["ep_status"] = compute_watched_count(episodes)
+            # Promote collection status to "看过" (2) when all main episodes are marked watched.
+            if (
+                ep_status_type == 2
+                and episodes
+                and state["ep_status"] == len(episodes)
+                and int(state.get("collection_type", 0) or 0) != 2
+            ):
+                client.set_collection_status(subject_id, 2)
+                state["collection_type"] = 2
             state["synced_at"] = time.time()
             save_bangumi_subject_state(slug, state)
-            if ep_status_type == 2:
-                record_last_played_episode(slug, episode_number)
+            if ep_status_type == 2 and latest_ep > 0:
+                record_last_played_episode(slug, latest_ep)
                 record_playback_activity(slug)
         except BangumiError as exc:
             if exc.status == 404:
@@ -1587,6 +1717,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         self.respond_json(
             {
                 "ok": True,
+                "updated_count": 1 if mode == "single" else len(targets),
                 "state": self._serialize_bangumi_state(state),
             }
         )
@@ -1737,6 +1868,11 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 next_link = f'<a href="/anime/{quote(slug)}/episode/{episode_number + 1}" class="nav-link">下一集 ➡</a>'
 
             storage_key = html.escape(f"av_progress_{slug}_{episode_number}", quote=True)
+            saved_ep = load_episode_progress(slug).get(episode_number, {})
+            resume_pos = f"{float(saved_ep.get('position_seconds', 0.0)):.3f}"
+            resume_dur = f"{float(saved_ep.get('duration_seconds', 0.0)):.3f}"
+            resume_done = "1" if saved_ep.get("completed") else "0"
+            progress_url = html.escape(f"/anime/{quote(slug)}/episodes/progress", quote=True)
             player_stage = render_video_player_stage(
                 target_url,
                 include_episode_nav=False,
@@ -1749,8 +1885,8 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{ep_title} - {title} - Anime Vault</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261218-icons">
-  <script defer src="/static/app.js?v=20261218-icons"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261226-epprogress">
+  <script defer src="/static/app.js?v=20261226-epprogress"></script>
   <style>
     .playlist-player-shell {{
       width: min(1240px, calc(100% - 32px));
@@ -1850,7 +1986,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
           {next_link}
         </div>
       </div>
-      <div class="local-player playlist-player" data-playlist-player data-storage-key="{storage_key}">
+      <div class="local-player playlist-player" data-playlist-player data-storage-key="{storage_key}" data-progress-url="{progress_url}" data-episode-number="{episode_number}" data-resume-position="{resume_pos}" data-resume-duration="{resume_dur}" data-resume-completed="{resume_done}">
         {player_stage}
       </div>
       <div class="episode-grid">
