@@ -384,6 +384,141 @@ if (backupPanels.length) {
   });
 }
 
+const devicePanel = document.querySelector("[data-device-panel]");
+if (devicePanel instanceof HTMLDetailsElement) {
+  const selectNode = devicePanel.querySelector("[data-device-select]");
+  const stateBadge = devicePanel.querySelector("[data-device-global-state]");
+  const messageNode = devicePanel.querySelector("[data-device-message]");
+  const nameInput = document.getElementById("deviceName");
+  const saveBtn = devicePanel.querySelector("[data-device-save]");
+  const syncBtn = devicePanel.querySelector("[data-device-sync]");
+
+  const setDeviceMsg = (text, state = "info") => {
+    if (messageNode instanceof HTMLElement) {
+      messageNode.textContent = text;
+      messageNode.dataset.state = state;
+    }
+  };
+  const setDeviceBusy = (busy) => {
+    devicePanel.querySelectorAll("button, select").forEach((el) => {
+      if (el instanceof HTMLButtonElement || el instanceof HTMLSelectElement) {
+        el.disabled = busy;
+      }
+    });
+    if (!busy && syncBtn instanceof HTMLButtonElement && selectNode instanceof HTMLSelectElement) {
+      syncBtn.disabled = (Number.parseInt(selectNode.value, 10) || 0) === 0;
+    }
+  };
+
+  selectNode?.addEventListener("change", async () => {
+    if (!(selectNode instanceof HTMLSelectElement)) return;
+    const deviceId = Number.parseInt(selectNode.value, 10) || 0;
+    setDeviceBusy(true);
+    setDeviceMsg("正在切换当前设备…", "pending");
+    try {
+      const resp = await fetch("/api/devices/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: deviceId }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `切换失败（HTTP ${resp.status}）`);
+      }
+      if (stateBadge instanceof HTMLElement) {
+        stateBadge.textContent = data.active_device_name || "默认";
+        stateBadge.dataset.state = data.active_device_id > 0 ? "ok" : "idle";
+      }
+      setDeviceMsg(`已切换到：${data.active_device_name || "默认（主配置）"}，正在刷新页面…`, "success");
+      window.setTimeout(() => window.location.reload(), 400);
+    } catch (error) {
+      setDeviceMsg(error.message || "切换失败，请重试。", "error");
+      setDeviceBusy(false);
+    }
+  });
+
+  syncBtn?.addEventListener("click", async () => {
+    const deviceId = selectNode instanceof HTMLSelectElement
+      ? (Number.parseInt(selectNode.value, 10) || 0)
+      : 0;
+    if (!deviceId) {
+      setDeviceMsg("请先选择一个设备，再点击同步。", "warning");
+      return;
+    }
+    setDeviceBusy(true);
+    setDeviceMsg("正在同步当前设备的剧集链接与 M3U8 备份…", "pending");
+    try {
+      const resp = await fetch("/api/devices/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: deviceId }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `同步失败（HTTP ${resp.status}）`);
+      }
+      setDeviceMsg(`同步完成：已保存 ${data.synced_count} 部番剧的链接与 M3U8 备份。`, "success");
+      window.setTimeout(() => window.location.reload(), 600);
+    } catch (error) {
+      setDeviceMsg(error.message || "同步失败，请重试。", "error");
+      setDeviceBusy(false);
+    }
+  });
+
+  saveBtn?.addEventListener("click", async () => {
+    const name = nameInput instanceof HTMLInputElement ? nameInput.value.trim() : "";
+    if (!name) {
+      setDeviceMsg("请输入设备名称。", "warning");
+      return;
+    }
+    setDeviceBusy(true);
+    setDeviceMsg("正在添加设备并备份当前链接与 M3U8…", "pending");
+    try {
+      const resp = await fetch("/api/devices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `添加失败（HTTP ${resp.status}）`);
+      }
+      setDeviceMsg(`已添加并切换到“${data.device.name}”，正在刷新页面…`, "success");
+      window.setTimeout(() => window.location.reload(), 450);
+    } catch (error) {
+      setDeviceMsg(error.message || "添加失败，请重试。", "error");
+      setDeviceBusy(false);
+    }
+  });
+
+  devicePanel.querySelectorAll("[data-device-delete]").forEach((btn) => {
+    if (!(btn instanceof HTMLButtonElement)) return;
+    btn.addEventListener("click", async () => {
+      const deviceId = Number.parseInt(btn.dataset.deviceDelete || "0", 10);
+      if (!deviceId || !window.confirm("确定删除这个设备及其保存的链接备份吗？")) {
+        return;
+      }
+      setDeviceBusy(true);
+      try {
+        const resp = await fetch("/api/devices/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: deviceId }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data.error || `删除失败（HTTP ${resp.status}）`);
+        }
+        setDeviceMsg("已删除设备配置，正在刷新页面…", "success");
+        window.setTimeout(() => window.location.reload(), 350);
+      } catch (error) {
+        setDeviceMsg(error.message || "删除失败，请重试。", "error");
+        setDeviceBusy(false);
+      }
+    });
+  });
+}
+
 const bangumiSettingsPanel = document.querySelector("[data-bangumi-settings-panel]");
 if (bangumiSettingsPanel instanceof HTMLDetailsElement) {
   const tokenInput = document.getElementById("bangumiToken");

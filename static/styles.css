@@ -527,12 +527,12 @@ button {
 
 .catalog-toolbar {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 20px;
   flex-wrap: wrap;
   margin-bottom: 24px;
-  padding-bottom: 20px;
+  padding-bottom: 18px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -621,7 +621,10 @@ button {
 }
 
 .catalog-files .btn {
+  width: 42px;
   min-height: 42px;
+  padding: 0;
+  justify-content: center;
 }
 
 .catalog-files .btn:disabled {
@@ -2607,11 +2610,11 @@ button {
   }
 
   .catalog-files {
-    flex-basis: 100%;
+    flex-basis: auto;
   }
 
   .catalog-files .btn {
-    flex: 1;
+    flex: 0 0 42px;
   }
 
   .search-box input {
@@ -3072,4 +3075,77 @@ button {
   color: #062118;
   font-size: 0.72rem;
   font-weight: 900;
+}
+
+/* ==========================================================================
+   Device Profile Selector Panel
+   ========================================================================== */
+
+.device-profile-list {
+  display: grid;
+  gap: 8px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.device-profile-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.device-profile-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.device-profile-info strong {
+  color: var(--ink);
+  font-size: 0.84rem;
+}
+
+.device-profile-info small {
+  color: var(--muted);
+  font-size: 0.72rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-profile-item .backup-button {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 0.74rem;
+}
+
+.device-empty-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.device-add-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.device-add-divider::before,
+.device-add-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
 }

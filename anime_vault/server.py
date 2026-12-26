@@ -39,6 +39,7 @@ from .config import (
     POSTER_DIR,
     STILLS_DIR,
 )
+from .devices import extract_link_snapshot, merge_device_links
 from .media import (
     episode_file_for_number,
     list_video_files,
@@ -68,11 +69,16 @@ from .repository import (
     create_anime,
     delete_anime,
     delete_bangumi_subject_state,
+    delete_device_profile,
     get_anime,
+    get_device_profile,
     load_all_bangumi_states,
+    load_all_device_anime_links,
     load_bangumi_settings,
     load_bangumi_subject_state,
     load_catalog,
+    load_device_anime_link,
+    load_device_profiles,
     load_episode_progress,
     export_catalog_archive,
     export_user_data,
@@ -85,10 +91,13 @@ from .repository import (
     save_access_password,
     save_bangumi_settings,
     save_bangumi_subject_state,
+    save_device_anime_link,
+    save_device_profile,
     save_episode_progress,
     save_episode_config,
     save_playback_url,
     set_anime_bangumi_subject_id,
+    sync_all_device_anime_links,
     update_anime,
     verify_access_password,
 )
@@ -106,6 +115,8 @@ ZIP_CONTENT_TYPES = {
 }
 AUTH_COOKIE_NAME = "anime_vault_session"
 AUTH_SESSION_SECONDS = 12 * 60 * 60
+DEVICE_COOKIE_NAME = "anime_vault_device"
+DEVICE_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
 AUTO_COMPLETE_RATIO = 0.85
 _BGM_PUSH_IN_FLIGHT_LOCK = threading.Lock()
 _BGM_PUSH_IN_FLIGHT: set[tuple[str, int, int]] = set()
@@ -130,6 +141,9 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/bangumi/search":
             self.search_bangumi_subjects()
+            return
+        if route == "/api/devices":
+            self.list_devices_route()
             return
         if self.handle_dynamic_route(include_body=True):
             return
@@ -170,6 +184,18 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/bangumi/sync-all":
             self.sync_all_bangumi_subjects()
+            return
+        if route == "/api/devices":
+            self.save_device_route()
+            return
+        if route == "/api/devices/select":
+            self.select_device_route()
+            return
+        if route == "/api/devices/delete":
+            self.delete_device_route()
+            return
+        if route == "/api/devices/sync":
+            self.sync_device_route()
             return
         if route == "/anime/create":
             self.create_anime_entry()
@@ -301,22 +327,55 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 return True
         return False
 
+    def active_device_id(self) -> int:
+        query_raw = parse_qs(urlparse(self.path).query).get("device", [""])[0].strip()
+        if query_raw.isdigit():
+            return int(query_raw)
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except (CookieError, ValueError):
+            return 0
+        morsel = cookie.get(DEVICE_COOKIE_NAME)
+        if morsel is None:
+            return 0
+        raw = morsel.value.strip()
+        return int(raw) if raw.isdigit() else 0
+
+    def active_device(self) -> dict[str, Any] | None:
+        return get_device_profile(self.active_device_id())
+
+    def with_device_links(self, anime: dict[str, Any]) -> dict[str, Any]:
+        device_id = self.active_device_id()
+        if device_id <= 0 or get_device_profile(device_id) is None:
+            return anime
+        snapshot = load_device_anime_link(device_id, str(anime["slug"]))
+        return merge_device_links(anime, snapshot)
+
     def animeko_url_token(self) -> str:
         token = parse_qs(urlparse(self.path).query).get("token", [""])[0].strip()
         return f"&token={quote(token)}" if token else ""
 
+    def animeko_url_device(self) -> str:
+        device = self.active_device()
+        return f"&device={device['id']}" if device is not None else ""
+
     def animeko_base_url(self) -> str:
-        forwarded = self.headers.get("X-Forwarded-Proto", "http").split(",", 1)[0].strip()
-        host = self.headers.get("Host", "127.0.0.1:8000")
+        forwarded = (self.headers.get("X-Forwarded-Proto", "") or "http").split(",", 1)[0].strip() or "http"
+        host = self.headers.get("Host", "127.0.0.1:8000").strip()
         return f"{forwarded}://{host}".rstrip("/")
 
     def animeko_subscription_url(self) -> str:
-        host = self.headers.get("Host", "127.0.0.1:8000")
-        hostname = urlparse(f"//{host}").hostname or "127.0.0.1"
-        if ":" in hostname and not hostname.startswith("["):
-            hostname = f"[{hostname}]"
-        token = quote(os.environ.get("ANIMEKO_API_TOKEN", "").strip(), safe="")
-        return f"http://{hostname}:8000/animeko/subscription?token={token}"
+        base = self.animeko_base_url()
+        token = os.environ.get("ANIMEKO_API_TOKEN", "").strip()
+        device = self.active_device()
+        params = []
+        if token:
+            params.append(f"token={quote(token, safe='')}")
+        if device is not None:
+            params.append(f"device={device['id']}")
+        suffix = f"?{'&'.join(params)}" if params else ""
+        return f"{base}/animeko/subscription{suffix}"
 
     def animeko_search(self, include_body: bool = True) -> None:
         if not include_body:
@@ -326,7 +385,14 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
         query = parse_qs(urlparse(self.path).query).get("keyword", [""])[0].strip().casefold()
-        token_suffix = self.animeko_url_token()
+        suffix_parts = []
+        token_raw = parse_qs(urlparse(self.path).query).get("token", [""])[0].strip()
+        if token_raw:
+            suffix_parts.append(f"token={quote(token_raw)}")
+        device = self.active_device()
+        if device is not None:
+            suffix_parts.append(f"device={device['id']}")
+        url_suffix = f"?{'&'.join(suffix_parts)}" if suffix_parts else ""
         results = []
         for anime in load_catalog():
             haystack = " ".join(
@@ -340,7 +406,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 {
                     "title": str(anime.get("title", anime["slug"])),
                     "name": str(anime.get("title", anime["slug"])),
-                    "url": f"{self.animeko_base_url()}/animeko/anime/{slug}{('?token=' + quote(parse_qs(urlparse(self.path).query).get('token', [''])[0])) if token_suffix else ''}",
+                    "url": f"{self.animeko_base_url()}/animeko/anime/{slug}{url_suffix}",
                 }
             )
         self.respond_json(results)
@@ -355,7 +421,14 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         token = parse_qs(parsed.query).get("token", [""])[0].strip()
-        token_query = f"?token={quote(token)}&keyword={{keyword}}" if token else "?keyword={{keyword}}"
+        device = self.active_device()
+        search_params = []
+        if token:
+            search_params.append(f"token={quote(token)}")
+        if device is not None:
+            search_params.append(f"device={device['id']}")
+        search_params.append("keyword={keyword}")
+        token_query = f"?{'&'.join(search_params)}"
         base = self.animeko_base_url()
         arguments = {
             "name": "Anime Vault",
@@ -406,8 +479,11 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if anime is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
+        anime = self.with_device_links(anime)
         token_suffix = self.animeko_url_token()
-        token_query = f"?{token_suffix.removeprefix('&')}" if token_suffix else ""
+        device_suffix = self.animeko_url_device()
+        combined_suffix = f"{token_suffix}{device_suffix}".removeprefix("&")
+        token_query = f"?{combined_suffix}" if combined_suffix else ""
         mode = str(anime.get("playback_mode", "online"))
         if mode == "local":
             count = len(list_video_files(str(anime.get("local_media_dir", ""))))
@@ -692,7 +768,10 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
 
     def get_catalog_entry(self, slug: str) -> dict[str, Any] | None:
         anime = get_anime(slug)
-        return anime if anime is not None and self.is_catalog_entry_available(anime) else None
+        if anime is None:
+            return None
+        anime = self.with_device_links(anime)
+        return anime if self.is_catalog_entry_available(anime) else None
 
     def render_home(
         self,
@@ -725,6 +804,72 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             <a class="privacy-link" href="/auth/setup">{'修改密码' if password_configured else '添加密码'}</a>
             {'<form method="post" action="/auth/logout"><button class="privacy-lock" type="submit">锁定</button></form>' if password_configured else ''}
           </div>
+        '''
+        devices = load_device_profiles()
+        active_dev = self.active_device()
+        active_dev_id = int(active_dev["id"]) if active_dev else 0
+        active_dev_label = html.escape(str(active_dev["name"])) if active_dev else "默认"
+        active_dev_state = "ok" if active_dev else "idle"
+        device_options = [
+            f'<option value="0"{" selected" if active_dev_id == 0 else ""}>默认（主配置）</option>'
+        ]
+        device_list_items = []
+        for dev in devices:
+            dev_id = int(dev["id"])
+            selected = " selected" if dev_id == active_dev_id else ""
+            device_options.append(
+                f'<option value="{dev_id}"{selected}>{html.escape(str(dev["name"]))}</option>'
+            )
+            link_count = int(dev.get("link_count", 0) or 0)
+            synced_at = float(dev.get("synced_at", 0.0) or 0.0)
+            sync_meta = (
+                f"已同步 {link_count} 部 · {time.strftime('%m-%d %H:%M', time.localtime(synced_at))}"
+                if synced_at > 0
+                else (f"已保存 {link_count} 部" if link_count > 0 else "尚未同步链接备份")
+            )
+            device_list_items.append(
+                f'''
+                <div class="device-profile-item" data-device-item="{dev_id}">
+                  <div class="device-profile-info">
+                    <strong>{html.escape(str(dev["name"]))}</strong>
+                    <small>{html.escape(sync_meta)}</small>
+                  </div>
+                  <button class="backup-button backup-button--danger" type="button" data-device-delete="{dev_id}">删除</button>
+                </div>
+                '''.strip()
+            )
+        device_list_markup = (
+            "".join(device_list_items)
+            if device_list_items
+            else '<p class="device-empty-hint">输入设备名称即可新增；每个设备会独立保存各番剧的链接与 M3U8 备份。</p>'
+        )
+        device_controls = f'''
+          <details class="backup-panel device-panel" data-device-panel>
+            <summary><span><small>Device Profile</small><strong>设备</strong></span><b class="backup-state" data-device-global-state data-state="{active_dev_state}">{active_dev_label}</b></summary>
+            <div class="backup-panel__body">
+              <label class="backup-field">
+                <span>当前设备（仅作用于本浏览器）</span>
+                <select class="bangumi-select" data-device-select>
+                  {"".join(device_options)}
+                </select>
+              </label>
+              <div class="backup-actions">
+                <button class="backup-button" type="button" data-device-sync{' disabled' if active_dev_id == 0 else ''}>同步</button>
+              </div>
+              <div class="device-profile-list" data-device-list>
+                {device_list_markup}
+              </div>
+              <div class="device-add-divider"><span>新增设备</span></div>
+              <label class="backup-field">
+                <span>设备名称</span>
+                <input id="deviceName" type="text" placeholder="例如：家里电脑 / 手机 / 平板" autocomplete="off">
+              </label>
+              <div class="backup-actions">
+                <button class="backup-button backup-button--secondary" type="button" data-device-save>添加并切换</button>
+              </div>
+              <p class="backup-message" data-device-message role="status" aria-live="polite" data-state="info">切换设备后使用该设备备份的剧集链接与 M3U8；点击“同步”可将当前链接与 M3U8 保存到所选设备。</p>
+            </div>
+          </details>
         '''
         bangumi_controls = f'''
           <details class="backup-panel bangumi-settings-panel" data-bangumi-settings-panel>
@@ -768,6 +913,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 "TOTAL_COUNT": str(len(catalog)),
                 "POSTER_CARDS": cards,
                 "PRIVACY_CONTROLS": privacy_controls,
+                "DEVICE_CONTROLS": device_controls,
                 "BANGUMI_CONTROLS": bangumi_controls,
                 "BACKUP_CONTROLS": backup_controls,
                 "ANIMEKO_SUBSCRIPTION_URL": html.escape(
@@ -795,7 +941,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
 
         self.render_anime_form(
             include_body=include_body,
-            values=self.anime_to_form_values(anime),
+            values=self.anime_to_form_values(self.with_device_links(anime)),
             mode="edit",
         )
 
@@ -848,13 +994,21 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
 
 
     def update_playback_url(self, slug: str) -> None:
-        if get_anime(slug) is None:
+        anime = get_anime(slug)
+        if anime is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
 
         form_data = self.read_form_data()
         playback_url = form_data.get("playback_url", [""])[0].strip()
-        save_playback_url(slug, playback_url)
+        active_dev = self.active_device()
+        if active_dev is not None:
+            effective = self.with_device_links(anime)
+            snapshot = extract_link_snapshot(effective)
+            snapshot["playback_url"] = playback_url
+            save_device_anime_link(int(active_dev["id"]), slug, snapshot)
+        else:
+            save_playback_url(slug, playback_url)
         self.redirect(f"/anime/{quote(slug)}", HTTPStatus.SEE_OTHER)
 
     def create_anime_entry(self) -> None:
@@ -875,7 +1029,8 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         self.redirect(f"/anime/{quote(values['slug'])}", HTTPStatus.SEE_OTHER)
 
     def update_anime_entry(self, slug: str) -> None:
-        if get_anime(slug) is None:
+        existing = get_anime(slug)
+        if existing is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
 
@@ -889,12 +1044,23 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             )
             return
 
-        update_anime(slug, result["record"])
+        active_dev = self.active_device()
+        if active_dev is not None:
+            # Update shared metadata on anime while isolating playback links/M3U8 to the active device.
+            merged_for_main = dict(result["record"])
+            main_snapshot = extract_link_snapshot(existing)
+            merged_for_main.update(main_snapshot)
+            update_anime(slug, merged_for_main)
+            save_device_anime_link(int(active_dev["id"]), slug, extract_link_snapshot(result["record"]))
+        else:
+            update_anime(slug, result["record"])
         self.redirect(f"/anime/{quote(slug)}", HTTPStatus.SEE_OTHER)
 
     def read_anime_form_record(self, existing_slug: str | None = None) -> dict[str, Any]:
         form_data, uploaded_files = self.read_request_data()
         existing_anime = get_anime(existing_slug) if existing_slug else None
+        if existing_anime is not None:
+            existing_anime = self.with_device_links(existing_anime)
 
         def field(name: str, default: str = "") -> str:
             return form_data.get(name, [default])[0].strip()
@@ -1099,7 +1265,8 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         }
 
     def update_episode_config(self, slug: str) -> None:
-        if get_anime(slug) is None:
+        anime = get_anime(slug)
+        if anime is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
 
@@ -1126,17 +1293,34 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         except ValueError:
             episode_start_number = 1
 
-        save_episode_config(
-            slug=slug,
-            episode_count=episode_count,
-            episode_root_domain=field("episode_root_domain"),
-            episode_route=field("episode_route"),
-            episode_query_prefix=field("episode_query_prefix"),
-            episode_start_number=episode_start_number,
-            episode_other=field("episode_other"),
-            playback_mode=playback_mode,
-            local_media_dir=local_media_dir,
-        )
+        active_dev = self.active_device()
+        if active_dev is not None:
+            snapshot = extract_link_snapshot(self.with_device_links(anime))
+            snapshot.update(
+                {
+                    "episode_count": episode_count,
+                    "episode_root_domain": field("episode_root_domain"),
+                    "episode_route": field("episode_route"),
+                    "episode_query_prefix": field("episode_query_prefix"),
+                    "episode_start_number": episode_start_number,
+                    "episode_other": field("episode_other"),
+                    "playback_mode": playback_mode,
+                    "local_media_dir": local_media_dir,
+                }
+            )
+            save_device_anime_link(int(active_dev["id"]), slug, snapshot)
+        else:
+            save_episode_config(
+                slug=slug,
+                episode_count=episode_count,
+                episode_root_domain=field("episode_root_domain"),
+                episode_route=field("episode_route"),
+                episode_query_prefix=field("episode_query_prefix"),
+                episode_start_number=episode_start_number,
+                episode_other=field("episode_other"),
+                playback_mode=playback_mode,
+                local_media_dir=local_media_dir,
+            )
         self.redirect(f"/anime/{quote(slug)}", HTTPStatus.SEE_OTHER)
 
     def update_episode_progress(self, slug: str) -> None:
@@ -1749,6 +1933,155 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             }
         )
 
+    def _device_cookie_header(self, device_id: int) -> str:
+        if device_id > 0:
+            return f"{DEVICE_COOKIE_NAME}={device_id}; Path=/; SameSite=Lax; Max-Age={DEVICE_COOKIE_MAX_AGE}"
+        return f"{DEVICE_COOKIE_NAME}=; Path=/; SameSite=Lax; Max-Age=0"
+
+    def list_devices_route(self) -> None:
+        devices = load_device_profiles()
+        active_dev = self.active_device()
+        self.respond_json(
+            {
+                "devices": devices,
+                "active_device_id": int(active_dev["id"]) if active_dev else 0,
+                "active_device_name": str(active_dev["name"]) if active_dev else "",
+            }
+        )
+
+    def save_device_route(self) -> None:
+        try:
+            body = self._read_json_body()
+            name = str(body.get("name", "") or "").strip()
+            raw_id = body.get("id")
+            device_id = int(raw_id) if raw_id not in (None, "", 0, "0") else None
+            existed = False
+            if device_id is None:
+                existed = any(d["name"] == name for d in load_device_profiles())
+            profile = save_device_profile(name=name, device_id=device_id)
+            if device_id is None and not existed:
+                # Snapshot the current anime links/M3U8 as this new device's initial backup.
+                snapshot_records = [self.with_device_links(a) for a in load_catalog()]
+                sync_all_device_anime_links(int(profile["id"]), snapshot_records)
+                profile = get_device_profile(int(profile["id"])) or profile
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "设备参数无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        payload = json.dumps(
+            {
+                "ok": True,
+                "device": profile,
+                "devices": load_device_profiles(),
+                "active_device_id": int(profile["id"]),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Set-Cookie", self._device_cookie_header(int(profile["id"])))
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def sync_device_route(self) -> None:
+        try:
+            body = self._read_json_body()
+            raw_id = body.get("id")
+            device_id = int(raw_id) if raw_id not in (None, "", 0, "0") else self.active_device_id()
+            if device_id <= 0:
+                raise ValueError("请先选择一个设备，再点击同步。")
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "设备 ID 无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        profile = get_device_profile(device_id)
+        if profile is None:
+            self.respond_json({"error": "未找到对应设备。"}, HTTPStatus.NOT_FOUND)
+            return
+        # Save the effective playback links/M3U8 of every anime into this device's backup snapshot.
+        saved_map = load_all_device_anime_links(device_id)
+        records = [
+            merge_device_links(anime, saved_map.get(str(anime["slug"])))
+            for anime in load_catalog()
+        ]
+        synced_count = sync_all_device_anime_links(device_id, records)
+        updated_profile = get_device_profile(device_id)
+        self.respond_json(
+            {
+                "ok": True,
+                "device": updated_profile,
+                "synced_count": synced_count,
+                "devices": load_device_profiles(),
+            }
+        )
+
+    def select_device_route(self) -> None:
+        try:
+            body = self._read_json_body()
+            raw_id = body.get("id", 0)
+            device_id = int(raw_id) if raw_id not in (None, "") else 0
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "设备 ID 无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        profile = get_device_profile(device_id) if device_id > 0 else None
+        if device_id > 0 and profile is None:
+            self.respond_json({"error": "未找到对应设备。"}, HTTPStatus.NOT_FOUND)
+            return
+        selected_id = int(profile["id"]) if profile else 0
+        payload = json.dumps(
+            {
+                "ok": True,
+                "active_device_id": selected_id,
+                "active_device_name": str(profile["name"]) if profile else "",
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Set-Cookie", self._device_cookie_header(selected_id))
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def delete_device_route(self) -> None:
+        try:
+            body = self._read_json_body()
+            device_id = int(body.get("id", 0))
+            if device_id <= 0:
+                raise ValueError("设备 ID 无效。")
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "设备 ID 无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        was_active = self.active_device_id() == device_id
+        deleted = delete_device_profile(device_id)
+        if not deleted:
+            self.respond_json({"error": "未找到要删除的设备。"}, HTTPStatus.NOT_FOUND)
+            return
+        payload = json.dumps(
+            {
+                "ok": True,
+                "devices": load_device_profiles(),
+                "active_device_id": 0 if was_active else self.active_device_id(),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if was_active:
+            self.send_header("Set-Cookie", self._device_cookie_header(0))
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
     def export_backup(self) -> None:
         try:
             payload = export_user_data()
@@ -1849,6 +2182,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if anime is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
+        anime = self.with_device_links(anime)
         if anime.get("playback_mode") == "local":
             self.send_error(HTTPStatus.NOT_FOUND, "Online playback is not configured")
             return
@@ -1866,6 +2200,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if anime is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
+        anime = self.with_device_links(anime)
 
         episode_count = int(anime.get("episode_count") or 0)
         if episode_number <= 0 or episode_number > episode_count:

@@ -174,6 +174,29 @@ class CreateM3U8AnimeTests(unittest.TestCase):
             homepage,
         )
 
+    def test_homepage_animeko_subscription_respects_https_proxy_headers(self) -> None:
+        with patch.dict(os.environ, {"ANIMEKO_API_TOKEN": "tok-proxy-test"}):
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", self.server.server_address[1], timeout=5
+            )
+            connection.request(
+                "GET",
+                "/",
+                headers={
+                    "Host": "anime.example.test",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            response = connection.getresponse()
+            homepage = response.read().decode("utf-8")
+            connection.close()
+
+        self.assertEqual(response.status, 200)
+        self.assertIn(
+            'data-copy-value="https://anime.example.test/animeko/subscription?token=tok-proxy-test"',
+            homepage,
+        )
+
     def test_url_list_can_create_and_parse_anime_without_images(self) -> None:
         fields = {
             "slug": "url-list-test",

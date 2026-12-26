@@ -142,6 +142,42 @@ def ensure_database() -> None:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS device_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                alist_base_url TEXT NOT NULL DEFAULT '',
+                match_prefixes TEXT NOT NULL DEFAULT '',
+                synced_at REAL NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL DEFAULT 0
+            )
+            """
+        )
+        ensure_column(connection, "device_profiles", "synced_at", "REAL NOT NULL DEFAULT 0")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS device_anime_links (
+                device_id INTEGER NOT NULL,
+                slug TEXT NOT NULL,
+                playback_url TEXT NOT NULL DEFAULT '',
+                playback_mode TEXT NOT NULL DEFAULT 'online',
+                local_media_dir TEXT NOT NULL DEFAULT '',
+                episode_count INTEGER NOT NULL DEFAULT 0,
+                episode_root_domain TEXT NOT NULL DEFAULT '',
+                episode_route TEXT NOT NULL DEFAULT '',
+                episode_query_prefix TEXT NOT NULL DEFAULT '',
+                episode_start_number INTEGER NOT NULL DEFAULT 1,
+                episode_other TEXT NOT NULL DEFAULT '',
+                resource_type TEXT NOT NULL DEFAULT 'link',
+                playlist_name TEXT NOT NULL DEFAULT '',
+                playlist_episodes_json TEXT NOT NULL DEFAULT '[]',
+                playlist_episode_offset INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (device_id, slug)
+            )
+            """
+        )
+        connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS episode_playback_progress (
                 slug TEXT NOT NULL,
                 episode_number INTEGER NOT NULL,
@@ -519,6 +555,10 @@ def delete_anime(slug: str) -> bool:
         )
         connection.execute(
             "DELETE FROM bangumi_subject_state WHERE slug = ?",
+            (slug,),
+        )
+        connection.execute(
+            "DELETE FROM device_anime_links WHERE slug = ?",
             (slug,),
         )
         cursor = connection.execute("DELETE FROM anime WHERE slug = ?", (slug,))
@@ -918,6 +958,269 @@ def delete_bangumi_subject_state(slug: str) -> None:
             (slug,),
         )
         connection.commit()
+
+
+def _row_to_device_profile(row: sqlite3.Row, link_count: int = 0) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "name": str(row["name"]),
+        "synced_at": float(row["synced_at"] or 0.0),
+        "created_at": float(row["created_at"] or 0.0),
+        "link_count": int(link_count),
+    }
+
+
+def load_device_profiles() -> list[dict[str, Any]]:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        counts = {
+            int(row[0]): int(row[1])
+            for row in connection.execute(
+                "SELECT device_id, COUNT(*) FROM device_anime_links GROUP BY device_id"
+            ).fetchall()
+        }
+        rows = connection.execute(
+            "SELECT id, name, synced_at, created_at FROM device_profiles ORDER BY id ASC"
+        ).fetchall()
+    return [_row_to_device_profile(row, counts.get(int(row["id"]), 0)) for row in rows]
+
+
+def get_device_profile(device_id: int) -> dict[str, Any] | None:
+    if device_id <= 0:
+        return None
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT id, name, synced_at, created_at FROM device_profiles WHERE id = ?",
+            (int(device_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        count_row = connection.execute(
+            "SELECT COUNT(*) FROM device_anime_links WHERE device_id = ?",
+            (int(device_id),),
+        ).fetchone()
+        link_count = int(count_row[0]) if count_row else 0
+    return _row_to_device_profile(row, link_count)
+
+
+def save_device_profile(
+    *,
+    name: str,
+    device_id: int | None = None,
+) -> dict[str, Any]:
+    cleaned_name = name.strip()
+    if not cleaned_name:
+        raise ValueError("设备名称不能为空。")
+    with sqlite3.connect(DB_PATH) as connection:
+        if device_id and int(device_id) > 0:
+            cursor = connection.execute(
+                "UPDATE device_profiles SET name = ? WHERE id = ?",
+                (cleaned_name, int(device_id)),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("未找到要更新的设备。")
+            saved_id = int(device_id)
+        else:
+            cursor = connection.execute(
+                """
+                INSERT INTO device_profiles (name, alist_base_url, match_prefixes, synced_at, created_at)
+                VALUES (?, '', '', 0, ?)
+                ON CONFLICT(name) DO UPDATE SET name = excluded.name
+                """,
+                (cleaned_name, time.time()),
+            )
+            row = connection.execute(
+                "SELECT id FROM device_profiles WHERE name = ?",
+                (cleaned_name,),
+            ).fetchone()
+            saved_id = int(row[0]) if row else int(cursor.lastrowid or 0)
+        connection.commit()
+    profile = get_device_profile(saved_id)
+    assert profile is not None
+    return profile
+
+
+def delete_device_profile(device_id: int) -> bool:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute(
+            "DELETE FROM device_anime_links WHERE device_id = ?",
+            (int(device_id),),
+        )
+        cursor = connection.execute(
+            "DELETE FROM device_profiles WHERE id = ?",
+            (int(device_id),),
+        )
+        deleted = cursor.rowcount > 0
+        connection.commit()
+    return deleted
+
+
+def _row_to_device_link(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        episodes = json.loads(row["playlist_episodes_json"] or "[]")
+        if not isinstance(episodes, list):
+            episodes = []
+    except json.JSONDecodeError:
+        episodes = []
+    return {
+        "device_id": int(row["device_id"]),
+        "slug": str(row["slug"]),
+        "playback_url": str(row["playback_url"] or ""),
+        "playback_mode": str(row["playback_mode"] or "online"),
+        "local_media_dir": str(row["local_media_dir"] or ""),
+        "episode_count": int(row["episode_count"] or 0),
+        "episode_root_domain": str(row["episode_root_domain"] or ""),
+        "episode_route": str(row["episode_route"] or ""),
+        "episode_query_prefix": str(row["episode_query_prefix"] or ""),
+        "episode_start_number": int(row["episode_start_number"] or 1),
+        "episode_other": str(row["episode_other"] or ""),
+        "resource_type": str(row["resource_type"] or "link"),
+        "playlist_name": str(row["playlist_name"] or ""),
+        "playlist_episodes": episodes,
+        "playlist_episode_offset": int(row["playlist_episode_offset"] or 0),
+        "updated_at": float(row["updated_at"] or 0.0),
+    }
+
+
+def load_device_anime_link(device_id: int, slug: str) -> dict[str, Any] | None:
+    if device_id <= 0:
+        return None
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT * FROM device_anime_links WHERE device_id = ? AND slug = ?",
+            (int(device_id), slug),
+        ).fetchone()
+    return _row_to_device_link(row) if row is not None else None
+
+
+def load_all_device_anime_links(device_id: int) -> dict[str, dict[str, Any]]:
+    if device_id <= 0:
+        return {}
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            "SELECT * FROM device_anime_links WHERE device_id = ?",
+            (int(device_id),),
+        ).fetchall()
+    return {str(row["slug"]): _row_to_device_link(row) for row in rows}
+
+
+def save_device_anime_link(device_id: int, slug: str, record: dict[str, Any]) -> None:
+    if device_id <= 0:
+        return
+    now = time.time()
+    episodes = record.get("playlist_episodes", [])
+    if not isinstance(episodes, list):
+        episodes = []
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute(
+            """
+            INSERT INTO device_anime_links (
+                device_id, slug, playback_url, playback_mode, local_media_dir,
+                episode_count, episode_root_domain, episode_route, episode_query_prefix,
+                episode_start_number, episode_other, resource_type, playlist_name,
+                playlist_episodes_json, playlist_episode_offset, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_id, slug) DO UPDATE SET
+                playback_url = excluded.playback_url,
+                playback_mode = excluded.playback_mode,
+                local_media_dir = excluded.local_media_dir,
+                episode_count = excluded.episode_count,
+                episode_root_domain = excluded.episode_root_domain,
+                episode_route = excluded.episode_route,
+                episode_query_prefix = excluded.episode_query_prefix,
+                episode_start_number = excluded.episode_start_number,
+                episode_other = excluded.episode_other,
+                resource_type = excluded.resource_type,
+                playlist_name = excluded.playlist_name,
+                playlist_episodes_json = excluded.playlist_episodes_json,
+                playlist_episode_offset = excluded.playlist_episode_offset,
+                updated_at = excluded.updated_at
+            """,
+            (
+                int(device_id),
+                slug,
+                str(record.get("playback_url", "") or ""),
+                str(record.get("playback_mode", "online") or "online"),
+                str(record.get("local_media_dir", "") or ""),
+                max(0, int(record.get("episode_count", 0) or 0)),
+                str(record.get("episode_root_domain", "") or ""),
+                str(record.get("episode_route", "") or ""),
+                str(record.get("episode_query_prefix", "") or ""),
+                int(record.get("episode_start_number", 1) or 1),
+                str(record.get("episode_other", "") or ""),
+                str(record.get("resource_type", "link") or "link"),
+                str(record.get("playlist_name", "") or ""),
+                json.dumps(episodes, ensure_ascii=False),
+                max(0, int(record.get("playlist_episode_offset", 0) or 0)),
+                now,
+            ),
+        )
+        connection.execute(
+            "UPDATE device_profiles SET synced_at = ? WHERE id = ?",
+            (now, int(device_id)),
+        )
+        connection.commit()
+
+
+def sync_all_device_anime_links(device_id: int, records: list[dict[str, Any]]) -> int:
+    """Save a full snapshot of all anime links & M3U8 playlists for a device."""
+    if device_id <= 0:
+        return 0
+    now = time.time()
+    rows = []
+    for record in records:
+        slug = str(record.get("slug", "") or "").strip()
+        if not slug:
+            continue
+        episodes = record.get("playlist_episodes", [])
+        if not isinstance(episodes, list):
+            episodes = []
+        rows.append(
+            (
+                int(device_id),
+                slug,
+                str(record.get("playback_url", "") or ""),
+                str(record.get("playback_mode", "online") or "online"),
+                str(record.get("local_media_dir", "") or ""),
+                max(0, int(record.get("episode_count", 0) or 0)),
+                str(record.get("episode_root_domain", "") or ""),
+                str(record.get("episode_route", "") or ""),
+                str(record.get("episode_query_prefix", "") or ""),
+                int(record.get("episode_start_number", 1) or 1),
+                str(record.get("episode_other", "") or ""),
+                str(record.get("resource_type", "link") or "link"),
+                str(record.get("playlist_name", "") or ""),
+                json.dumps(episodes, ensure_ascii=False),
+                max(0, int(record.get("playlist_episode_offset", 0) or 0)),
+                now,
+            )
+        )
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute(
+            "DELETE FROM device_anime_links WHERE device_id = ?",
+            (int(device_id),),
+        )
+        if rows:
+            connection.executemany(
+                """
+                INSERT INTO device_anime_links (
+                    device_id, slug, playback_url, playback_mode, local_media_dir,
+                    episode_count, episode_root_domain, episode_route, episode_query_prefix,
+                    episode_start_number, episode_other, resource_type, playlist_name,
+                    playlist_episodes_json, playlist_episode_offset, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        connection.execute(
+            "UPDATE device_profiles SET synced_at = ? WHERE id = ?",
+            (now, int(device_id)),
+        )
+        connection.commit()
+    return len(rows)
 
 
 def export_user_data() -> dict[str, Any]:
