@@ -79,7 +79,8 @@ def ensure_database() -> None:
                 playlist_name TEXT NOT NULL DEFAULT '',
                 playlist_episodes_json TEXT NOT NULL DEFAULT '[]',
                 playlist_episode_offset INTEGER NOT NULL DEFAULT 0,
-                last_played_episode INTEGER NOT NULL DEFAULT 0
+                last_played_episode INTEGER NOT NULL DEFAULT 0,
+                bangumi_subject_id INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -108,6 +109,36 @@ def ensure_database() -> None:
         )
         ensure_column(
             connection, "anime", "last_played_episode", "INTEGER NOT NULL DEFAULT 0"
+        )
+        ensure_column(
+            connection, "anime", "bangumi_subject_id", "INTEGER NOT NULL DEFAULT 0"
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bangumi_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                access_token TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                nickname TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                auto_sync INTEGER NOT NULL DEFAULT 1,
+                updated_at REAL NOT NULL DEFAULT 0
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bangumi_subject_state (
+                slug TEXT PRIMARY KEY,
+                subject_id INTEGER NOT NULL,
+                collection_type INTEGER NOT NULL DEFAULT 0,
+                ep_status INTEGER NOT NULL DEFAULT 0,
+                total_episodes INTEGER NOT NULL DEFAULT 0,
+                subject_name TEXT NOT NULL DEFAULT '',
+                episodes_json TEXT NOT NULL DEFAULT '[]',
+                synced_at REAL NOT NULL DEFAULT 0
+            )
+            """
         )
         connection.execute(
             """
@@ -355,8 +386,9 @@ def create_anime(record: dict[str, Any]) -> None:
                 playlist_name,
                 playlist_episodes_json,
                 playlist_episode_offset,
-                last_played_episode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_played_episode,
+                bangumi_subject_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record["slug"],
@@ -384,6 +416,7 @@ def create_anime(record: dict[str, Any]) -> None:
                 json.dumps(record["playlist_episodes"], ensure_ascii=False),
                 record["playlist_episode_offset"],
                 record["last_played_episode"],
+                max(0, int(record.get("bangumi_subject_id", 0) or 0)),
             ),
         )
         connection.commit()
@@ -392,14 +425,19 @@ def create_anime(record: dict[str, Any]) -> None:
 
 def update_anime(slug: str, record: dict[str, Any]) -> None:
     with sqlite3.connect(DB_PATH) as connection:
-        current_last_played = connection.execute(
-            "SELECT last_played_episode FROM anime WHERE slug = ?",
+        current_row = connection.execute(
+            "SELECT last_played_episode, bangumi_subject_id FROM anime WHERE slug = ?",
             (slug,),
         ).fetchone()
-        last_played = int(current_last_played[0]) if current_last_played else 0
+        last_played = int(current_row[0]) if current_row else 0
+        current_subject_id = int(current_row[1] or 0) if current_row else 0
         episode_count = int(record["episode_count"])
         if episode_count == 0 or last_played > episode_count:
             last_played = 0
+        if "bangumi_subject_id" in record:
+            bangumi_subject_id = max(0, int(record.get("bangumi_subject_id", 0) or 0))
+        else:
+            bangumi_subject_id = current_subject_id
 
         connection.execute(
             """
@@ -427,7 +465,8 @@ def update_anime(slug: str, record: dict[str, Any]) -> None:
                 playlist_name = ?,
                 playlist_episodes_json = ?,
                 playlist_episode_offset = ?,
-                last_played_episode = ?
+                last_played_episode = ?,
+                bangumi_subject_id = ?
             WHERE slug = ?
             """,
             (
@@ -455,9 +494,15 @@ def update_anime(slug: str, record: dict[str, Any]) -> None:
                 json.dumps(record["playlist_episodes"], ensure_ascii=False),
                 record["playlist_episode_offset"],
                 last_played,
+                bangumi_subject_id,
                 slug,
             ),
         )
+        if bangumi_subject_id != current_subject_id:
+            connection.execute(
+                "DELETE FROM bangumi_subject_state WHERE slug = ?",
+                (slug,),
+            )
         connection.commit()
     load_catalog.cache_clear()
 
@@ -470,6 +515,10 @@ def delete_anime(slug: str) -> bool:
         )
         connection.execute(
             "DELETE FROM anime_playback_activity WHERE slug = ?",
+            (slug,),
+        )
+        connection.execute(
+            "DELETE FROM bangumi_subject_state WHERE slug = ?",
             (slug,),
         )
         cursor = connection.execute("DELETE FROM anime WHERE slug = ?", (slug,))
@@ -653,6 +702,177 @@ def save_episode_progress(
         )
         connection.commit()
     load_catalog.cache_clear()
+
+
+def load_bangumi_settings() -> dict[str, Any]:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT * FROM bangumi_settings WHERE id = 1"
+        ).fetchone()
+    if row is None:
+        return {
+            "access_token": "",
+            "username": "",
+            "nickname": "",
+            "user_agent": "",
+            "auto_sync": True,
+            "updated_at": 0.0,
+        }
+    return {
+        "access_token": str(row["access_token"] or ""),
+        "username": str(row["username"] or ""),
+        "nickname": str(row["nickname"] or ""),
+        "user_agent": str(row["user_agent"] or ""),
+        "auto_sync": bool(row["auto_sync"]),
+        "updated_at": float(row["updated_at"] or 0.0),
+    }
+
+
+def save_bangumi_settings(
+    *,
+    access_token: str,
+    username: str,
+    nickname: str,
+    user_agent: str,
+    auto_sync: bool,
+) -> None:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute(
+            """
+            INSERT INTO bangumi_settings (
+                id, access_token, username, nickname, user_agent, auto_sync, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                access_token = excluded.access_token,
+                username = excluded.username,
+                nickname = excluded.nickname,
+                user_agent = excluded.user_agent,
+                auto_sync = excluded.auto_sync,
+                updated_at = excluded.updated_at
+            """,
+            (
+                access_token.strip(),
+                username.strip(),
+                nickname.strip(),
+                user_agent.strip(),
+                1 if auto_sync else 0,
+                time.time(),
+            ),
+        )
+        connection.commit()
+
+
+def clear_bangumi_settings() -> None:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute("DELETE FROM bangumi_settings WHERE id = 1")
+        connection.commit()
+
+
+def set_anime_bangumi_subject_id(slug: str, subject_id: int) -> None:
+    normalized_id = max(0, int(subject_id))
+    with sqlite3.connect(DB_PATH) as connection:
+        current = connection.execute(
+            "SELECT bangumi_subject_id FROM anime WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+        previous_id = int(current[0] or 0) if current else 0
+        connection.execute(
+            "UPDATE anime SET bangumi_subject_id = ? WHERE slug = ?",
+            (normalized_id, slug),
+        )
+        if normalized_id != previous_id:
+            connection.execute(
+                "DELETE FROM bangumi_subject_state WHERE slug = ?",
+                (slug,),
+            )
+        connection.commit()
+    load_catalog.cache_clear()
+
+
+def _row_to_bangumi_state(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        episodes = json.loads(row["episodes_json"] or "[]")
+        if not isinstance(episodes, list):
+            episodes = []
+    except json.JSONDecodeError:
+        episodes = []
+    return {
+        "slug": str(row["slug"]),
+        "subject_id": int(row["subject_id"] or 0),
+        "collection_type": int(row["collection_type"] or 0),
+        "ep_status": int(row["ep_status"] or 0),
+        "total_episodes": int(row["total_episodes"] or 0),
+        "subject_name": str(row["subject_name"] or ""),
+        "episodes": episodes,
+        "synced_at": float(row["synced_at"] or 0.0),
+    }
+
+
+def load_bangumi_subject_state(slug: str) -> dict[str, Any] | None:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            "SELECT * FROM bangumi_subject_state WHERE slug = ?",
+            (slug,),
+        ).fetchone()
+    return _row_to_bangumi_state(row) if row is not None else None
+
+
+def load_all_bangumi_states() -> dict[str, dict[str, Any]]:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute("SELECT * FROM bangumi_subject_state").fetchall()
+    return {str(row["slug"]): _row_to_bangumi_state(row) for row in rows}
+
+
+def save_bangumi_subject_state(slug: str, state: dict[str, Any]) -> None:
+    episodes = state.get("episodes", [])
+    if not isinstance(episodes, list):
+        episodes = []
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute(
+            """
+            INSERT INTO bangumi_subject_state (
+                slug,
+                subject_id,
+                collection_type,
+                ep_status,
+                total_episodes,
+                subject_name,
+                episodes_json,
+                synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+                subject_id = excluded.subject_id,
+                collection_type = excluded.collection_type,
+                ep_status = excluded.ep_status,
+                total_episodes = excluded.total_episodes,
+                subject_name = excluded.subject_name,
+                episodes_json = excluded.episodes_json,
+                synced_at = excluded.synced_at
+            """,
+            (
+                slug,
+                max(0, int(state.get("subject_id", 0) or 0)),
+                int(state.get("collection_type", 0) or 0),
+                max(0, int(state.get("ep_status", 0) or 0)),
+                max(0, int(state.get("total_episodes", 0) or 0)),
+                str(state.get("subject_name", "") or ""),
+                json.dumps(episodes, ensure_ascii=False),
+                float(state.get("synced_at", time.time()) or time.time()),
+            ),
+        )
+        connection.commit()
+
+
+def delete_bangumi_subject_state(slug: str) -> None:
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute(
+            "DELETE FROM bangumi_subject_state WHERE slug = ?",
+            (slug,),
+        )
+        connection.commit()
 
 
 def export_user_data() -> dict[str, Any]:

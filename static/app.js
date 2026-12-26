@@ -358,20 +358,428 @@ document.querySelectorAll("[data-copy-subscription]").forEach((button) => {
   });
 });
 
-const backupDetails = document.querySelector(".backup-panel");
-if (backupDetails instanceof HTMLDetailsElement) {
+const backupPanels = Array.from(document.querySelectorAll(".backup-panel")).filter(
+  (panel) => panel instanceof HTMLDetailsElement,
+);
+if (backupPanels.length) {
   document.addEventListener("click", (event) => {
-    if (!backupDetails.open) {
-      return;
-    }
-    if (event.target instanceof Node && !backupDetails.contains(event.target)) {
-      backupDetails.open = false;
-    }
+    backupPanels.forEach((panel) => {
+      if (!panel.open) {
+        return;
+      }
+      if (event.target instanceof Node && !panel.contains(event.target)) {
+        panel.open = false;
+      }
+    });
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && backupDetails.open) {
-      backupDetails.open = false;
+    if (event.key !== "Escape") {
+      return;
     }
+    backupPanels.forEach((panel) => {
+      if (panel.open) {
+        panel.open = false;
+      }
+    });
+  });
+}
+
+const bangumiSettingsPanel = document.querySelector("[data-bangumi-settings-panel]");
+if (bangumiSettingsPanel instanceof HTMLDetailsElement) {
+  const tokenInput = document.getElementById("bangumiToken");
+  const uaInput = document.getElementById("bangumiUserAgent");
+  const autoSyncInput = document.getElementById("bangumiAutoSync");
+  const stateBadge = bangumiSettingsPanel.querySelector("[data-bangumi-global-state]");
+  const messageNode = bangumiSettingsPanel.querySelector("[data-bangumi-global-message]");
+  const saveButton = bangumiSettingsPanel.querySelector("[data-bangumi-save]");
+  const syncAllButton = bangumiSettingsPanel.querySelector("[data-bangumi-sync-all]");
+  const clearButton = bangumiSettingsPanel.querySelector("[data-bangumi-clear]");
+  const actionButtons = [saveButton, syncAllButton, clearButton].filter(
+    (btn) => btn instanceof HTMLButtonElement,
+  );
+
+  const setGlobalState = (text, level) => {
+    if (stateBadge instanceof HTMLElement) {
+      stateBadge.textContent = text;
+      stateBadge.dataset.state = level;
+    }
+  };
+  const setGlobalMessage = (text, state = "info") => {
+    if (messageNode instanceof HTMLElement) {
+      messageNode.textContent = text;
+      messageNode.dataset.state = state;
+    }
+  };
+  const setGlobalBusy = (busy) => {
+    actionButtons.forEach((btn) => {
+      btn.disabled = busy;
+    });
+  };
+
+  saveButton?.addEventListener("click", async () => {
+    setGlobalBusy(true);
+    setGlobalState("验证中", "checking");
+    setGlobalMessage("正在验证 Bangumi Personal Access Token…", "pending");
+    try {
+      const response = await fetch("/api/bangumi/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          access_token: tokenInput instanceof HTMLInputElement ? tokenInput.value.trim() : "",
+          user_agent: uaInput instanceof HTMLInputElement ? uaInput.value.trim() : "",
+          auto_sync: autoSyncInput instanceof HTMLInputElement ? autoSyncInput.checked : true,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || `保存失败（HTTP ${response.status}）`);
+      }
+      if (tokenInput instanceof HTMLInputElement) {
+        tokenInput.value = "";
+        tokenInput.placeholder = `已保存（${data.token_hint || "••••"}），留空保持不变`;
+      }
+      setGlobalState(data.username ? `已连接 @${data.username}` : "已连接", "ok");
+      setGlobalMessage(`验证成功：${data.nickname || data.username || "Bangumi 用户"}。进入番剧详情页即可绑定条目并同步进度。`, "success");
+    } catch (error) {
+      setGlobalState("验证失败", "error");
+      setGlobalMessage(error.message || "保存失败，请重试。", "error");
+    } finally {
+      setGlobalBusy(false);
+    }
+  });
+
+  syncAllButton?.addEventListener("click", async () => {
+    setGlobalBusy(true);
+    setGlobalState("同步中", "checking");
+    setGlobalMessage("正在从 Bangumi 同步全部已绑定番剧的进度…", "pending");
+    try {
+      const response = await fetch("/api/bangumi/sync-all", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || `同步失败（HTTP ${response.status}）`);
+      }
+      if (data.total === 0) {
+        setGlobalState("已连接", "ok");
+        setGlobalMessage("目前还没有绑定任何 Bangumi 条目，请先在番剧详情页绑定。", "info");
+        return;
+      }
+      if (data.failed > 0) {
+        setGlobalState("部分失败", "warn");
+        setGlobalMessage(`已同步 ${data.synced}/${data.total} 部，${data.failed} 部失败：${(data.errors || [])[0] || ""}`, "warning");
+      } else {
+        setGlobalState("已同步", "ok");
+        setGlobalMessage(`已同步 ${data.synced} 部番剧的 Bangumi 进度，页面即将刷新…`, "success");
+        window.setTimeout(() => window.location.reload(), RELOAD_DELAY_MS);
+      }
+    } catch (error) {
+      setGlobalState("同步失败", "error");
+      setGlobalMessage(error.message || "同步失败，请重试。", "error");
+    } finally {
+      setGlobalBusy(false);
+    }
+  });
+
+  clearButton?.addEventListener("click", async () => {
+    if (!window.confirm("确定清除已保存的 Bangumi Access Token 吗？已绑定的条目 ID 会保留。")) {
+      return;
+    }
+    setGlobalBusy(true);
+    try {
+      const response = await fetch("/api/bangumi/settings/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!response.ok) {
+        throw new Error(`清除失败（HTTP ${response.status}）`);
+      }
+      if (tokenInput instanceof HTMLInputElement) {
+        tokenInput.value = "";
+        tokenInput.placeholder = "粘贴 Personal Access Token";
+      }
+      setGlobalState("未配置", "idle");
+      setGlobalMessage("已清除 Bangumi 访问令牌。", "info");
+    } catch (error) {
+      setGlobalMessage(error.message || "清除失败，请重试。", "error");
+    } finally {
+      setGlobalBusy(false);
+    }
+  });
+}
+
+const bangumiDetailPanel = document.querySelector("[data-bangumi-panel]");
+if (bangumiDetailPanel instanceof HTMLElement) {
+  const messageNode = bangumiDetailPanel.querySelector("[data-bangumi-message]");
+  const stateBadge = bangumiDetailPanel.querySelector("[data-bangumi-state]");
+  const progressFill = bangumiDetailPanel.querySelector("[data-bangumi-progress-fill]");
+  const progressText = bangumiDetailPanel.querySelector("[data-bangumi-progress-text]");
+  const statusSelect = bangumiDetailPanel.querySelector("[data-bangumi-status-select]");
+  const epInput = bangumiDetailPanel.querySelector("[data-bangumi-ep-input]");
+  const lastPlayedValue = document.querySelector("[data-last-played-value]");
+  const bindUrl = bangumiDetailPanel.dataset.bindUrl || "";
+  const searchUrl = bangumiDetailPanel.dataset.searchUrl || "";
+  const syncUrl = bangumiDetailPanel.dataset.syncUrl || "";
+  const statusUrl = bangumiDetailPanel.dataset.statusUrl || "";
+  const episodeUrl = bangumiDetailPanel.dataset.episodeUrl || "";
+
+  const setMessage = (text, state = "info") => {
+    if (messageNode instanceof HTMLElement) {
+      messageNode.textContent = text;
+      messageNode.dataset.state = state;
+    }
+  };
+  const setStateBadge = (text, level) => {
+    if (stateBadge instanceof HTMLElement) {
+      stateBadge.textContent = text;
+      stateBadge.dataset.state = level;
+    }
+  };
+  const setPanelBusy = (busy) => {
+    bangumiDetailPanel.querySelectorAll("button, select").forEach((el) => {
+      if (el instanceof HTMLButtonElement || el instanceof HTMLSelectElement) {
+        el.disabled = busy;
+      }
+    });
+  };
+  const requestJson = async (url, payload) => {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || `操作失败（HTTP ${response.status}）`);
+    }
+    return data;
+  };
+
+  const applyEpisodeBadges = (watchedList) => {
+    const watchedSet = new Set((watchedList || []).map((n) => Number(n)));
+    document.querySelectorAll(".episode-card").forEach((card) => {
+      const epAttr = Number(card.getAttribute("data-bgm-episode") || card.getAttribute("data-episode-number") || 0);
+      if (!epAttr) return;
+      const existing = card.querySelector("[data-bgm-watched-badge]");
+      if (watchedSet.has(epAttr)) {
+        if (!existing) {
+          const badge = document.createElement("span");
+          badge.className = "episode-card__bgm-badge";
+          badge.dataset.bgmWatchedBadge = "";
+          badge.textContent = "BGM 已看";
+          card.appendChild(badge);
+        }
+      } else if (existing) {
+        existing.remove();
+      }
+    });
+  };
+
+  const applyState = (state) => {
+    if (!state) return;
+    const epStatus = Number(state.ep_status || 0);
+    const total = Number(state.total_episodes || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((epStatus / total) * 100)) : 0;
+    if (progressFill instanceof HTMLElement) {
+      progressFill.style.width = `${pct}%`;
+    }
+    if (progressText instanceof HTMLElement) {
+      progressText.textContent = total > 0 ? `${epStatus} / ${total} 集` : `已看 ${epStatus} 集`;
+    }
+    if (statusSelect instanceof HTMLSelectElement && state.collection_type > 0) {
+      statusSelect.value = String(state.collection_type);
+    }
+    applyEpisodeBadges(state.watched_episodes || []);
+    setStateBadge("已同步", "ok");
+  };
+
+  const bindSubject = async (subjectId) => {
+    setPanelBusy(true);
+    setMessage("正在绑定 Bangumi 条目并拉取进度…", "pending");
+    try {
+      const data = await requestJson(bindUrl, { subject_id: subjectId });
+      if (data.warning) {
+        setMessage(`${data.warning} 页面即将刷新…`, "warning");
+      } else {
+        setMessage("绑定成功，正在刷新页面…", "success");
+      }
+      window.setTimeout(() => window.location.reload(), 600);
+    } catch (error) {
+      setMessage(error.message || "绑定失败，请重试。", "error");
+      setPanelBusy(false);
+    }
+  };
+
+  const searchInput = bangumiDetailPanel.querySelector("[data-bangumi-search-input]");
+  const searchBtn = bangumiDetailPanel.querySelector("[data-bangumi-search-button]");
+  const directBindBtn = bangumiDetailPanel.querySelector("[data-bangumi-direct-bind]");
+  const resultsNode = bangumiDetailPanel.querySelector("[data-bangumi-results]");
+
+  const runSearch = async () => {
+    if (!(searchInput instanceof HTMLInputElement) || !(resultsNode instanceof HTMLElement)) return;
+    const keyword = searchInput.value.trim();
+    if (!keyword) {
+      setMessage("请输入要搜索的番剧名称或 Bangumi 条目链接。", "warning");
+      return;
+    }
+    if (/bgm\.tv\/subject\/\d+|bangumi\.tv\/subject\/\d+|chii\.in\/subject\/\d+|^\d+$/i.test(keyword)) {
+      await bindSubject(keyword);
+      return;
+    }
+    setPanelBusy(true);
+    setMessage("正在搜索 Bangumi 动画条目…", "pending");
+    resultsNode.hidden = true;
+    resultsNode.innerHTML = "";
+    try {
+      const response = await fetch(`${searchUrl}?q=${encodeURIComponent(keyword)}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || `搜索失败（HTTP ${response.status}）`);
+      }
+      const results = Array.isArray(data.results) ? data.results : [];
+      if (!results.length) {
+        setMessage("未找到匹配的 Bangumi 动画条目，可以换个关键词或直接输入条目 ID。", "warning");
+        return;
+      }
+      results.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "bangumi-result-item";
+        const info = document.createElement("div");
+        info.className = "bangumi-result-info";
+        const title = document.createElement("strong");
+        title.textContent = item.name_cn || item.name || `#${item.id}`;
+        const meta = document.createElement("small");
+        const parts = [`ID ${item.id}`];
+        if (item.date) parts.push(item.date);
+        if (item.eps > 0) parts.push(`${item.eps} 集`);
+        if (item.name && item.name_cn && item.name !== item.name_cn) parts.push(item.name);
+        meta.textContent = parts.join(" · ");
+        info.append(title, meta);
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "backup-button";
+        btn.textContent = "绑定";
+        btn.addEventListener("click", () => {
+          void bindSubject(String(item.id));
+        });
+        row.append(info, btn);
+        resultsNode.appendChild(row);
+      });
+      resultsNode.hidden = false;
+      setMessage(`找到 ${results.length} 个候选条目，请选择对应番剧点击“绑定”。`, "success");
+    } catch (error) {
+      setMessage(error.message || "搜索失败，请重试。", "error");
+    } finally {
+      setPanelBusy(false);
+    }
+  };
+
+  searchBtn?.addEventListener("click", () => void runSearch());
+  searchInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void runSearch();
+    }
+  });
+  directBindBtn?.addEventListener("click", () => {
+    if (searchInput instanceof HTMLInputElement) {
+      void bindSubject(searchInput.value.trim());
+    }
+  });
+
+  bangumiDetailPanel.querySelector("[data-bangumi-sync]")?.addEventListener("click", async () => {
+    setPanelBusy(true);
+    setStateBadge("同步中", "checking");
+    setMessage("正在拉取 Bangumi 最新追番进度…", "pending");
+    try {
+      const data = await requestJson(syncUrl, {});
+      applyState(data.state);
+      setMessage(`同步完成：${data.state.collection_label} · ${data.state.ep_status}${data.state.total_episodes ? ` / ${data.state.total_episodes}` : ""} 集。`, "success");
+    } catch (error) {
+      setStateBadge("同步失败", "error");
+      setMessage(error.message || "同步失败，请重试。", "error");
+    } finally {
+      setPanelBusy(false);
+    }
+  });
+
+  bangumiDetailPanel.querySelector("[data-bangumi-unbind]")?.addEventListener("click", async () => {
+    if (!window.confirm("确定解绑当前 Bangumi 条目吗？（不会删除 Bangumi 账号上的记录）")) {
+      return;
+    }
+    await bindSubject(0);
+  });
+
+  statusSelect?.addEventListener("change", async () => {
+    if (!(statusSelect instanceof HTMLSelectElement)) return;
+    const type = Number(statusSelect.value);
+    if (!type) return;
+    setPanelBusy(true);
+    setStateBadge("更新中", "checking");
+    setMessage("正在更新 Bangumi 收藏状态…", "pending");
+    try {
+      const data = await requestJson(statusUrl, { type });
+      applyState(data.state);
+      setMessage(`已将 Bangumi 收藏状态更新为“${data.state.collection_label}”。`, "success");
+    } catch (error) {
+      setStateBadge("失败", "error");
+      setMessage(error.message || "更新状态失败，请重试。", "error");
+    } finally {
+      setPanelBusy(false);
+    }
+  });
+
+  const markEpisode = async (mode) => {
+    if (!(epInput instanceof HTMLInputElement)) return;
+    const episodeNumber = Number.parseInt(epInput.value, 10);
+    if (!Number.isFinite(episodeNumber) || episodeNumber <= 0) {
+      setMessage("请输入大于 0 的集数。", "warning");
+      return;
+    }
+    setPanelBusy(true);
+    setStateBadge("上报中", "checking");
+    setMessage(
+      mode === "upto"
+        ? `正在将第 1~${episodeNumber} 集同步为“看过”…`
+        : `正在将第 ${episodeNumber} 集同步为“看过”…`,
+      "pending",
+    );
+    try {
+      const data = await requestJson(episodeUrl, {
+        episode_number: episodeNumber,
+        status: 2,
+        mode,
+      });
+      applyState(data.state);
+      if (lastPlayedValue instanceof HTMLElement) {
+        lastPlayedValue.textContent = String(episodeNumber);
+      }
+      if (data.state.total_episodes <= 0 || episodeNumber < data.state.total_episodes) {
+        epInput.value = String(episodeNumber + 1);
+      }
+      setMessage(
+        mode === "upto"
+          ? `已同步：第 1~${episodeNumber} 集标记为已看。`
+          : `已同步：第 ${episodeNumber} 集标记为已看。`,
+        "success",
+      );
+    } catch (error) {
+      setStateBadge("失败", "error");
+      setMessage(error.message || "更新剧集进度失败，请重试。", "error");
+    } finally {
+      setPanelBusy(false);
+    }
+  };
+
+  bangumiDetailPanel.querySelector("[data-bangumi-mark-one]")?.addEventListener("click", () => {
+    void markEpisode("single");
+  });
+  bangumiDetailPanel.querySelector("[data-bangumi-mark-upto]")?.addEventListener("click", () => {
+    void markEpisode("upto");
   });
 }
 

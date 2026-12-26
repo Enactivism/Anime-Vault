@@ -221,10 +221,19 @@ git diff --check
 | `/animeko/subscription` | GET | Animeko 订阅配置 |
 | `/animeko/search?keyword=...` | GET | Animeko 搜索接口 |
 | `/animeko/anime/<slug>` | GET | Animeko 番剧详情和分集 |
+| `/animeko/episode/<slug>/<n>` | GET/HEAD | Animeko 分集播放追踪与跳转/流式播放 |
 | `/api/catalog/export` | GET | 导出全部番剧资料与图片为 `.zip` 压缩包 |
 | `/api/catalog/import` | POST | 从 `.zip` 压缩包导入番剧资料与图片 |
 | `/api/backup/export` | GET | 导出番剧资料 JSON（供云端备份使用） |
 | `/api/backup/import` | POST | 导入番剧资料或恢复旧版完整备份 |
+| `/api/bangumi/settings` | GET/POST | 读取或保存并验证 Bangumi Personal Access Token |
+| `/api/bangumi/settings/clear` | POST | 清除已保存的 Bangumi Access Token |
+| `/api/bangumi/search?q=...` | GET | 搜索 Bangumi 动画条目 |
+| `/api/bangumi/sync-all` | POST | 同步全部已绑定番剧的 Bangumi 进度 |
+| `/anime/<slug>/bangumi/bind` | POST | 绑定或解绑 Bangumi 条目（支持数字 ID 或条目链接） |
+| `/anime/<slug>/bangumi/sync` | POST | 拉取该番剧的 Bangumi 追番进度 |
+| `/anime/<slug>/bangumi/status` | POST | 更新该番剧在 Bangumi 的收藏状态 |
+| `/anime/<slug>/bangumi/episode` | POST | 标记单集或批量标记到指定集数为已看 |
 
 `/api/catalog/import` 接收 `application/zip`（或 `multipart/form-data`）；`/api/backup/import` 要求 `Content-Type: application/json`。设置网页访问密码后，Animeko 路由需要令牌；网页端的本地导出、导入和备份接口仍由浏览器会话保护。
 
@@ -375,7 +384,7 @@ http://运行设备IP:8000/animeko/subscription
 
 适配接口会为每个剧集输出独立的“第 N 集”文本，保证 Animeko 能识别分集编号。原始 M3U8 标题保存在链接的 `title` 属性中，不会干扰集数解析。
 
-当番剧配置为在线路由或 M3U8 时，Animeko 会直接获得对应播放地址；如果使用本地媒体模式，Animeko 会获得 Anime Vault 的本地视频接口，因此 Animeko 设备必须能够访问同一个服务地址。
+当番剧配置为在线路由或 M3U8 时，Animeko 会通过 Anime Vault 的 `/animeko/episode/<slug>/<n>` 跳转接口再跳转到对应播放地址；如果使用本地媒体模式，Animeko 会通过该接口流式读取本地视频。服务端在收到真实的 `GET` 播放请求后（忽略 `HEAD` 与极小范围探测请求），会自动记录“上一次播放”集数和最近播放活动。使用本地媒体模式时，Animeko 设备仍需能够访问同一个服务地址。
 
 ### Animeko 与访问密码
 
@@ -398,6 +407,16 @@ http://运行设备IP:8000/animeko/search?token=令牌&keyword={keyword}
 ```
 
 详情页地址会自动携带令牌。令牌也可以通过 `token` 查询参数、`X-Animeko-Token` 请求头或 `Authorization: Bearer 令牌` 传递。令牌只用于 Animeko 只读接口，不会改变网页端访问密码；请不要把令牌提交到公开规则仓库。令牌泄露后重新生成并重启服务即可。
+
+## Bangumi 进度同步
+
+Anime Vault 支持接入免费、官方的 Bangumi（番组计划）API v0，与同样登录该账号的 Animeko 共用追番进度与收藏状态（全程仅使用 Python 标准库，不引入第三方依赖）：
+
+1. 前往 [Bangumi Personal Access Token 页面](https://next.bgm.tv/demo/access-token) 登录并生成一个令牌（API 文档见 [bangumi.github.io/api](https://bangumi.github.io/api/)）。
+2. 在首页右上角点击 **Bangumi** 面板，粘贴令牌并点击“保存并测试”（令牌只保存在本机 SQLite `bangumi_settings` 表中，接口不会回传明文）。
+3. 在番剧详情页的 **Bangumi 进度同步** 面板中搜索番剧名称并绑定条目，也可直接粘贴 `https://bgm.tv/subject/ID` 或数字 ID（新增/编辑表单同样支持填写）。
+4. 绑定后可在详情页切换收藏状态（想看 / 在看 / 看过 / 搁置 / 抛弃）、标记单集或“看到本集”批量标记、一键拉取最新进度；已看集数会在剧集卡片显示 **BGM 已看**，首页海报墙也会显示进度徽标。
+5. 开启“本地播放看完一集后自动同步到 Bangumi”后，本地媒体页内播放完成一集时会自动在后台同步到 Bangumi。
 
 ## 数据持久化和备份
 

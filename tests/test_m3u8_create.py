@@ -123,7 +123,24 @@ class CreateM3U8AnimeTests(unittest.TestCase):
 
         self.assertEqual(response.status, 200)
         self.assertIn(">第 4 集<", detail_page)
-        self.assertIn("https://media.example.test/%E5%8A%A8%E6%BC%AB/%5B01%5D.mp4", detail_page)
+        self.assertIn("/animeko/episode/dr-stone-playlist-test/1", detail_page)
+
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_address[1], timeout=5
+        )
+        connection.request("GET", "/animeko/episode/dr-stone-playlist-test/1")
+        redirect_response = connection.getresponse()
+        redirect_response.read()
+        connection.close()
+
+        self.assertEqual(redirect_response.status, 302)
+        self.assertEqual(
+            redirect_response.getheader("Location"),
+            "https://media.example.test/%E5%8A%A8%E6%BC%AB/%5B01%5D.mp4",
+        )
+        updated = get_anime("dr-stone-playlist-test")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["last_played_episode"], 1)
 
         connection = http.client.HTTPConnection(
             "127.0.0.1", self.server.server_address[1], timeout=5

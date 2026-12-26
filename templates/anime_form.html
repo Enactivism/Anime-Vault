@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{{FORM_TITLE}} - Anime Vault</title>
   <meta name="description" content="新增或编辑番剧配置页面。">
-  <link rel="stylesheet" href="/static/styles.css?v=20261204-redesign">
-  <script defer src="/static/app.js?v=20261204-redesign"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=20261226-bangumi">
+  <script defer src="/static/app.js?v=20261226-bangumi"></script>
 </head>
 <body class="anime-form-page">
   <div class="page-shell page-shell--form">
@@ -117,6 +117,10 @@
               <label class="editor-field">
                 <span>关键词</span>
                 <textarea name="keyword_text" rows="6" placeholder="每行一个关键词，或用逗号分隔">{{KEYWORD_TEXT}}</textarea>
+              </label>
+              <label class="editor-field editor-field--wide">
+                <span>Bangumi 条目 ID 或链接（可选）</span>
+                <input name="bangumi_subject_id" type="text" value="{{BANGUMI_SUBJECT_ID}}" placeholder="例如 454684 或 https://bgm.tv/subject/454684">
               </label>
               <label class="editor-field editor-field--wide">
                 <span>资料来源</span>

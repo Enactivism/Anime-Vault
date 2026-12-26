@@ -2610,3 +2610,258 @@ button {
     width: 100%;
   }
 }
+
+/* ==========================================================================
+   Bangumi Progress Sync UI
+   ========================================================================== */
+
+.bangumi-help-link {
+  margin-left: 6px;
+  color: var(--cyan);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.bangumi-help-link:hover {
+  text-decoration: underline;
+}
+
+.bangumi-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-soft);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bangumi-checkbox input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.backup-button--danger {
+  border-color: rgba(251, 113, 133, 0.35);
+  background: rgba(251, 113, 133, 0.12);
+  color: #fecdd3;
+}
+
+.backup-button--danger:hover {
+  background: rgba(251, 113, 133, 0.22);
+  border-color: rgba(251, 113, 133, 0.55);
+}
+
+.poster-card__bgm-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(244, 114, 182, 0.22);
+  border: 1px solid rgba(244, 114, 182, 0.4);
+  color: #fbcfe8;
+  font-size: 0.68rem;
+  font-weight: 750;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.poster-card__bgm-pill[data-bgm-type="2"] {
+  background: rgba(52, 211, 153, 0.22);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #a7f3d0;
+}
+
+.bangumi-panel {
+  display: grid;
+  gap: 14px;
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xl);
+  background: rgba(18, 22, 34, 0.76);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.bangumi-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bangumi-panel__eyebrow {
+  margin: 0 0 2px;
+  color: #f472b6;
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.bangumi-panel__head h2 {
+  margin: 0;
+  font-size: 1.12rem;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.bangumi-subject-link:hover {
+  color: #f9a8d4;
+  text-decoration: underline;
+}
+
+.bangumi-panel__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bangumi-panel__note {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 0.88rem;
+  line-height: 1.6;
+}
+
+.bangumi-panel__note a {
+  color: var(--cyan);
+  font-weight: 650;
+}
+
+.bangumi-panel__note a:hover {
+  text-decoration: underline;
+}
+
+.bangumi-bind-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bangumi-bind-row .bangumi-input {
+  flex: 1 1 240px;
+}
+
+.bangumi-input,
+.bangumi-select {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: rgba(9, 11, 16, 0.72);
+  color: var(--ink);
+  font-size: 0.86rem;
+  outline: none;
+}
+
+.bangumi-input:focus,
+.bangumi-select:focus {
+  border-color: #f472b6;
+  box-shadow: 0 0 0 3px rgba(244, 114, 182, 0.18);
+}
+
+.bangumi-input--ep {
+  width: 82px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bangumi-results {
+  display: grid;
+  gap: 8px;
+}
+
+.bangumi-result-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.bangumi-result-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bangumi-result-info strong {
+  color: var(--ink);
+  font-size: 0.9rem;
+}
+
+.bangumi-result-info small {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.bangumi-progress-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.bangumi-progress-bar {
+  flex: 1;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.bangumi-progress-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #f472b6, var(--accent));
+  transition: width 220ms ease;
+}
+
+.bangumi-progress-text {
+  flex: none;
+  color: var(--ink);
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.bangumi-controls-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.bangumi-inline-field {
+  display: grid;
+  gap: 6px;
+  color: var(--ink-soft);
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+.bangumi-mark-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.episode-card__bgm-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  color: #6ee7b7;
+  font-size: 0.66rem;
+  font-weight: 750;
+  width: fit-content;
+}

@@ -8,15 +8,30 @@ from email import policy
 from email.parser import BytesParser
 import os
 import re
+import threading
 import time
 import traceback
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from .bangumi import (
+    BANGUMI_TOKEN_URL,
+    COLLECTION_STATUS_LABELS,
+    DEFAULT_USER_AGENT,
+    BangumiClient,
+    BangumiError,
+    compute_watched_count,
+    find_episode_by_number,
+    find_episodes_up_to,
+    format_token_hint,
+    parse_subject_id,
+    pull_subject_state,
+)
 from .config import (
     ALLOWED_IMAGE_SUFFIXES,
     BASE_DIR,
@@ -37,6 +52,7 @@ from .renderers import (
     display_episode_number,
     local_placeholder_url,
     render_anime_form_page,
+    render_bangumi_section,
     render_card,
     render_chip_list,
     render_episode_section,
@@ -47,9 +63,14 @@ from .renderers import (
 )
 from .repository import (
     anime_exists,
+    clear_bangumi_settings,
     create_anime,
     delete_anime,
+    delete_bangumi_subject_state,
     get_anime,
+    load_all_bangumi_states,
+    load_bangumi_settings,
+    load_bangumi_subject_state,
     load_catalog,
     export_catalog_archive,
     export_user_data,
@@ -60,9 +81,12 @@ from .repository import (
     record_last_played_episode,
     load_privacy_settings,
     save_access_password,
+    save_bangumi_settings,
+    save_bangumi_subject_state,
     save_episode_progress,
     save_episode_config,
     save_playback_url,
+    set_anime_bangumi_subject_id,
     update_anime,
     verify_access_password,
 )
@@ -96,6 +120,12 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if route == "/api/catalog/export":
             self.export_catalog()
             return
+        if route == "/api/bangumi/settings":
+            self.get_bangumi_settings()
+            return
+        if route == "/api/bangumi/search":
+            self.search_bangumi_subjects()
+            return
         if self.handle_dynamic_route(include_body=True):
             return
         super().do_GET()
@@ -127,9 +157,38 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if route == "/api/catalog/import":
             self.import_catalog()
             return
+        if route == "/api/bangumi/settings":
+            self.save_bangumi_settings_route()
+            return
+        if route == "/api/bangumi/settings/clear":
+            self.clear_bangumi_settings_route()
+            return
+        if route == "/api/bangumi/sync-all":
+            self.sync_all_bangumi_subjects()
+            return
         if route == "/anime/create":
             self.create_anime_entry()
             return
+        if route.startswith("/anime/") and route.endswith("/bangumi/bind"):
+            slug = route.removeprefix("/anime/").removesuffix("/bangumi/bind").strip("/")
+            if slug:
+                self.bind_anime_bangumi(slug)
+                return
+        if route.startswith("/anime/") and route.endswith("/bangumi/sync"):
+            slug = route.removeprefix("/anime/").removesuffix("/bangumi/sync").strip("/")
+            if slug:
+                self.sync_anime_bangumi(slug)
+                return
+        if route.startswith("/anime/") and route.endswith("/bangumi/status"):
+            slug = route.removeprefix("/anime/").removesuffix("/bangumi/status").strip("/")
+            if slug:
+                self.update_anime_bangumi_status(slug)
+                return
+        if route.startswith("/anime/") and route.endswith("/bangumi/episode"):
+            slug = route.removeprefix("/anime/").removesuffix("/bangumi/episode").strip("/")
+            if slug:
+                self.update_anime_bangumi_episode(slug)
+                return
         if route.startswith("/anime/") and route.endswith("/delete"):
             slug = route.removeprefix("/anime/").removesuffix("/delete").strip("/")
             if slug:
@@ -171,6 +230,13 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             if slug:
                 self.animeko_detail(slug, include_body)
                 return True
+        if route.startswith("/animeko/episode/"):
+            inner_route = route.removeprefix("/animeko/episode/").strip("/")
+            if "/" in inner_route:
+                slug, episode_raw = inner_route.rsplit("/", 1)
+                if slug and episode_raw.isdigit():
+                    self.animeko_episode(slug, int(episode_raw), include_body=include_body)
+                    return True
         if route == "/":
             self.render_home(include_body=include_body)
             return True
@@ -331,6 +397,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
         token_suffix = self.animeko_url_token()
+        token_query = f"?{token_suffix.removeprefix('&')}" if token_suffix else ""
         mode = str(anime.get("playback_mode", "online"))
         if mode == "local":
             count = len(list_video_files(str(anime.get("local_media_dir", ""))))
@@ -339,13 +406,12 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         else:
             count = int(anime.get("episode_count") or 0)
         items = []
+        base_url = self.animeko_base_url()
+        encoded_slug = quote(slug, safe="")
         for episode in range(1, count + 1):
-            if mode == "local":
-                href = f"{self.animeko_base_url()}/anime/{quote(slug, safe='')}/local-episode/{episode}{('?' + token_suffix.removeprefix('&')) if token_suffix else ''}"
-            else:
-                href = compose_episode_url(anime, episode)
-                if not href:
-                    continue
+            if mode != "local" and not compose_episode_url(anime, episode).strip():
+                continue
+            href = f"{base_url}/animeko/episode/{encoded_slug}/{episode}{token_query}"
             title = ""
             if anime.get("resource_type") == "playlist":
                 title = str(anime.get("playlist_episodes", [])[episode - 1].get("title", "") or "")
@@ -361,6 +427,44 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             title=html.escape(str(anime.get("title", slug))), episodes="".join(items)
         )
         self.respond_html(page, include_body=include_body)
+
+    def animeko_episode(
+        self, slug: str, episode_number: int, include_body: bool = True
+    ) -> None:
+        """Stream or redirect an Animeko episode and record playback on real GET requests."""
+        anime = self.get_catalog_entry(slug)
+        if anime is None:
+            self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
+            return
+        if episode_number <= 0:
+            self.send_error(HTTPStatus.NOT_FOUND, "Episode not found")
+            return
+        if anime.get("playback_mode") == "local":
+            self._stream_local_episode_file(
+                anime,
+                slug,
+                episode_number,
+                include_body=include_body,
+                record_activity=True,
+            )
+            return
+
+        episode_count = (
+            len(anime.get("playlist_episodes", []))
+            if anime.get("resource_type") == "playlist"
+            else int(anime.get("episode_count") or 0)
+        )
+        if episode_number > episode_count:
+            self.send_error(HTTPStatus.NOT_FOUND, "Episode not found")
+            return
+        target_url = compose_episode_url(anime, episode_number).strip()
+        if not target_url:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Episode URL is not configured")
+            return
+        if include_body:
+            record_last_played_episode(slug, episode_number)
+            record_playback_activity(slug)
+        self.redirect(target_url, HTTPStatus.FOUND)
 
     def password_is_configured(self) -> bool:
         return load_privacy_settings() is not None
@@ -585,13 +689,57 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         include_body: bool = True,
     ) -> None:
         catalog = self.combined_catalog()
-        cards = "\n".join(render_card(anime) for anime in catalog)
+        bangumi_states = load_all_bangumi_states()
+        bangumi_settings = load_bangumi_settings()
+        bangumi_configured = bool(bangumi_settings["access_token"])
+        bangumi_badge_state = "ok" if bangumi_configured else "idle"
+        bangumi_badge_label = (
+            f"已连接 @{html.escape(bangumi_settings['username'])}"
+            if bangumi_configured and bangumi_settings["username"]
+            else ("已连接" if bangumi_configured else "未配置")
+        )
+        bangumi_auto_checked = " checked" if bangumi_settings["auto_sync"] else ""
+        bangumi_user_agent = html.escape(bangumi_settings["user_agent"], quote=True)
+        bangumi_token_placeholder = (
+            f"已保存（{html.escape(format_token_hint(bangumi_settings['access_token']), quote=True)}），留空保持不变"
+            if bangumi_configured
+            else "粘贴 Personal Access Token"
+        )
+        cards = "\n".join(
+            render_card(anime, bangumi_state=bangumi_states.get(str(anime["slug"])))
+            for anime in catalog
+        )
         password_configured = self.password_is_configured()
         privacy_controls = f'''
           <div class="privacy-controls">
             <a class="privacy-link" href="/auth/setup">{'修改密码' if password_configured else '添加密码'}</a>
             {'<form method="post" action="/auth/logout"><button class="privacy-lock" type="submit">锁定</button></form>' if password_configured else ''}
           </div>
+        '''
+        bangumi_controls = f'''
+          <details class="backup-panel bangumi-settings-panel" data-bangumi-settings-panel>
+            <summary><span><small>Bangumi Sync</small><strong>Bangumi</strong></span><b class="backup-state" data-bangumi-global-state data-state="{bangumi_badge_state}">{bangumi_badge_label}</b></summary>
+            <div class="backup-panel__body">
+              <label class="backup-field">
+                <span>Personal Access Token <a class="bangumi-help-link" href="{BANGUMI_TOKEN_URL}" target="_blank" rel="noreferrer">获取令牌 ↗</a></span>
+                <input id="bangumiToken" type="password" placeholder="{bangumi_token_placeholder}" autocomplete="off">
+              </label>
+              <label class="backup-field">
+                <span>User-Agent（可选）</span>
+                <input id="bangumiUserAgent" type="text" value="{bangumi_user_agent}" placeholder="{html.escape(DEFAULT_USER_AGENT, quote=True)}" autocomplete="off">
+              </label>
+              <label class="bangumi-checkbox">
+                <input id="bangumiAutoSync" type="checkbox"{bangumi_auto_checked}>
+                <span>本地播放看完一集后自动同步到 Bangumi</span>
+              </label>
+              <div class="backup-actions">
+                <button class="backup-button" type="button" data-bangumi-save>保存并测试</button>
+                <button class="backup-button backup-button--secondary" type="button" data-bangumi-sync-all>同步全部</button>
+                <button class="backup-button backup-button--danger" type="button" data-bangumi-clear>清除</button>
+              </div>
+              <p class="backup-message" data-bangumi-global-message role="status" aria-live="polite" data-state="info">令牌仅保存在本机 SQLite 中，不会上传到其他服务器。与 Animeko 登录同一 Bangumi 账号即可互通追番进度。</p>
+            </div>
+          </details>
         '''
         backup_controls = '''
           <details class="backup-panel">
@@ -610,6 +758,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 "TOTAL_COUNT": str(len(catalog)),
                 "POSTER_CARDS": cards,
                 "PRIVACY_CONTROLS": privacy_controls,
+                "BANGUMI_CONTROLS": bangumi_controls,
                 "BACKUP_CONTROLS": backup_controls,
                 "ANIMEKO_SUBSCRIPTION_URL": html.escape(
                     self.animeko_subscription_url(), quote=True
@@ -646,6 +795,8 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND, "Anime not found")
             return
 
+        bangumi_settings = load_bangumi_settings()
+        bangumi_state = load_bangumi_subject_state(slug)
         page = render_template(
             "detail.html",
             {
@@ -655,7 +806,12 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
                 "STUDIO": html.escape(anime["studio"]),
                 "SYNOPSIS": html.escape(anime["synopsis"]),
                 "PLAYBACK_SECTION": render_playback_section(anime),
-                "EPISODE_SECTION": render_episode_section(anime),
+                "BANGUMI_SECTION": render_bangumi_section(
+                    anime, bangumi_settings, bangumi_state
+                ),
+                "EPISODE_SECTION": render_episode_section(
+                    anime, bangumi_state=bangumi_state
+                ),
                 "POSTER_URL": (
                     asset_url(anime["poster_path"])
                     if anime.get("poster_path")
@@ -759,6 +915,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             "episode_start_number": field("episode_start_number", "1"),
             "playlist_episode_offset": field("playlist_episode_offset", "0"),
             "episode_other": field("episode_other"),
+            "bangumi_subject_id": field("bangumi_subject_id"),
         }
         if existing_slug:
             values["form_action"] = f"/anime/{quote(existing_slug)}/edit"
@@ -858,6 +1015,11 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         except ValueError as exc:
             return {"values": values, "record": None, "error": str(exc)}
 
+        try:
+            bangumi_subject_id = parse_subject_id(values["bangumi_subject_id"])
+        except ValueError as exc:
+            return {"values": values, "record": None, "error": str(exc)}
+
         record = {
             "slug": values["slug"],
             "title": values["title"],
@@ -884,6 +1046,7 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             "playlist_name": playlist_name or values["playlist_name"],
             "playlist_episodes": playlist_episodes,
             "last_played_episode": 0,
+            "bangumi_subject_id": bangumi_subject_id,
         }
         return {"values": values, "record": record, "error": ""}
 
@@ -918,6 +1081,11 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             "episode_start_number": str(anime.get("episode_start_number") or 1),
             "playlist_episode_offset": str(anime.get("playlist_episode_offset") or 0),
             "episode_other": str(anime.get("episode_other", "")),
+            "bangumi_subject_id": (
+                str(int(anime.get("bangumi_subject_id") or 0))
+                if int(anime.get("bangumi_subject_id") or 0) > 0
+                else ""
+            ),
         }
 
     def update_episode_config(self, slug: str) -> None:
@@ -1006,9 +1174,422 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         )
         if watched_seconds >= 600:
             record_playback_activity(slug)
+        if completed:
+            self._schedule_bangumi_episode_push(slug, anime, episode_number)
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+
+    def _read_json_body(self) -> dict[str, Any]:
+        content_length = int(self.headers.get("Content-Length", "0") or 0)
+        if content_length <= 0:
+            return {}
+        raw = self.rfile.read(content_length).decode("utf-8")
+        if not raw.strip():
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须是 JSON 对象。")
+        return data
+
+    def _bangumi_client_from_settings(self) -> tuple[BangumiClient, dict[str, Any]]:
+        settings = load_bangumi_settings()
+        token = str(settings.get("access_token", "") or "").strip()
+        if not token:
+            raise BangumiError("请先在首页右上角「Bangumi」面板配置 Personal Access Token。", status=401)
+        client = BangumiClient(
+            access_token=token,
+            user_agent=str(settings.get("user_agent", "") or ""),
+        )
+        return client, settings
+
+    def _bangumi_ensure_username(
+        self, client: BangumiClient, settings: dict[str, Any]
+    ) -> str:
+        username = str(settings.get("username", "") or "").strip()
+        if username:
+            return username
+        me = client.get_me()
+        username = str(me.get("username", "") or "").strip()
+        nickname = str(me.get("nickname", "") or username).strip()
+        save_bangumi_settings(
+            access_token=str(settings.get("access_token", "") or ""),
+            username=username,
+            nickname=nickname,
+            user_agent=str(settings.get("user_agent", "") or ""),
+            auto_sync=bool(settings.get("auto_sync", True)),
+        )
+        return username
+
+    def _serialize_bangumi_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        collection_type = int(state.get("collection_type", 0) or 0)
+        episodes = state.get("episodes", [])
+        if not isinstance(episodes, list):
+            episodes = []
+        return {
+            "subject_id": int(state.get("subject_id", 0) or 0),
+            "collection_type": collection_type,
+            "collection_label": COLLECTION_STATUS_LABELS.get(collection_type, "未收藏"),
+            "ep_status": int(state.get("ep_status", 0) or 0),
+            "total_episodes": int(state.get("total_episodes", 0) or 0),
+            "subject_name": str(state.get("subject_name", "") or ""),
+            "synced_at": float(state.get("synced_at", 0.0) or 0.0),
+            "watched_episodes": sorted(
+                {
+                    int(float(ep.get("ep") or ep.get("sort") or 0))
+                    for ep in episodes
+                    if isinstance(ep, dict)
+                    and int(ep.get("status", 0) or 0) == 2
+                    and float(ep.get("ep") or ep.get("sort") or 0) > 0
+                    and float(ep.get("ep") or ep.get("sort") or 0).is_integer()
+                }
+            ),
+        }
+
+    def _push_bangumi_watched_episode(
+        self,
+        slug: str,
+        subject_id: int,
+        target_episode_number: int,
+    ) -> dict[str, Any]:
+        client, settings = self._bangumi_client_from_settings()
+        username = self._bangumi_ensure_username(client, settings)
+        state = pull_subject_state(client, username, subject_id)
+        if int(state.get("collection_type", 0) or 0) == 0:
+            client.set_collection_status(subject_id, 3)
+            state["collection_type"] = 3
+        episode = find_episode_by_number(state.get("episodes", []), target_episode_number)
+        if episode is None:
+            raise BangumiError(
+                f"在 Bangumi 条目 #{subject_id} 中未找到第 {target_episode_number} 集。",
+                status=404,
+            )
+        client.set_episode_status(int(episode["id"]), 2)
+        episode["status"] = 2
+        state["ep_status"] = compute_watched_count(state.get("episodes", []))
+        state["synced_at"] = time.time()
+        save_bangumi_subject_state(slug, state)
+        return state
+
+    def _schedule_bangumi_episode_push(
+        self,
+        slug: str,
+        anime: dict[str, Any],
+        episode_number: int,
+    ) -> None:
+        subject_id = int(anime.get("bangumi_subject_id", 0) or 0)
+        if subject_id <= 0:
+            return
+        settings = load_bangumi_settings()
+        if not settings.get("access_token") or not settings.get("auto_sync"):
+            return
+        target_episode = display_episode_number(anime, episode_number)
+
+        def worker() -> None:
+            try:
+                self._push_bangumi_watched_episode(slug, subject_id, target_episode)
+            except Exception:
+                return
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def get_bangumi_settings(self) -> None:
+        settings = load_bangumi_settings()
+        token = str(settings.get("access_token", "") or "")
+        self.respond_json(
+            {
+                "configured": bool(token),
+                "username": str(settings.get("username", "") or ""),
+                "nickname": str(settings.get("nickname", "") or ""),
+                "user_agent": str(settings.get("user_agent", "") or ""),
+                "auto_sync": bool(settings.get("auto_sync", True)),
+                "token_hint": format_token_hint(token),
+                "updated_at": float(settings.get("updated_at", 0.0) or 0.0),
+            }
+        )
+
+    def save_bangumi_settings_route(self) -> None:
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "请求数据无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        current = load_bangumi_settings()
+        raw_token = str(body.get("access_token", "") or "").strip()
+        token = raw_token or str(current.get("access_token", "") or "").strip()
+        user_agent = str(body.get("user_agent", current.get("user_agent", "")) or "").strip()
+        auto_sync = bool(body.get("auto_sync", current.get("auto_sync", True)))
+        if not token:
+            self.respond_json({"error": "请填写 Bangumi Personal Access Token。"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            client = BangumiClient(access_token=token, user_agent=user_agent)
+            me = client.get_me()
+        except BangumiError as exc:
+            status = HTTPStatus.UNAUTHORIZED if exc.status == 401 else HTTPStatus.BAD_GATEWAY
+            self.respond_json({"error": str(exc)}, status)
+            return
+
+        username = str(me.get("username", "") or "").strip()
+        nickname = str(me.get("nickname", "") or username).strip()
+        save_bangumi_settings(
+            access_token=token,
+            username=username,
+            nickname=nickname,
+            user_agent=user_agent,
+            auto_sync=auto_sync,
+        )
+        self.respond_json(
+            {
+                "ok": True,
+                "configured": True,
+                "username": username,
+                "nickname": nickname,
+                "user_agent": user_agent,
+                "auto_sync": auto_sync,
+                "token_hint": format_token_hint(token),
+            }
+        )
+
+    def clear_bangumi_settings_route(self) -> None:
+        clear_bangumi_settings()
+        self.respond_json({"ok": True, "configured": False})
+
+    def search_bangumi_subjects(self) -> None:
+        keyword = parse_qs(urlparse(self.path).query).get("q", [""])[0].strip()
+        if not keyword:
+            self.respond_json({"results": []})
+            return
+        try:
+            client, _ = self._bangumi_client_from_settings()
+            results = client.search_anime(keyword, limit=8)
+        except BangumiError as exc:
+            status = HTTPStatus.UNAUTHORIZED if exc.status == 401 else HTTPStatus.BAD_GATEWAY
+            self.respond_json({"error": str(exc)}, status)
+            return
+        self.respond_json({"results": results})
+
+    def bind_anime_bangumi(self, slug: str) -> None:
+        if get_anime(slug) is None:
+            self.respond_json({"error": "未找到对应番剧。"}, HTTPStatus.NOT_FOUND)
+            return
+        try:
+            body = self._read_json_body()
+            subject_id = parse_subject_id(body.get("subject_id", ""))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "条目 ID 无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        set_anime_bangumi_subject_id(slug, subject_id)
+        if subject_id <= 0:
+            delete_bangumi_subject_state(slug)
+            self.respond_json({"ok": True, "subject_id": 0, "state": None})
+            return
+
+        try:
+            client, settings = self._bangumi_client_from_settings()
+            username = self._bangumi_ensure_username(client, settings)
+            state = pull_subject_state(client, username, subject_id)
+            save_bangumi_subject_state(slug, state)
+        except BangumiError as exc:
+            self.respond_json(
+                {
+                    "ok": True,
+                    "subject_id": subject_id,
+                    "state": None,
+                    "warning": f"已保存条目 ID {subject_id}，但拉取进度失败：{exc}",
+                }
+            )
+            return
+
+        self.respond_json(
+            {
+                "ok": True,
+                "subject_id": subject_id,
+                "state": self._serialize_bangumi_state(state),
+            }
+        )
+
+    def sync_anime_bangumi(self, slug: str) -> None:
+        anime = get_anime(slug)
+        if anime is None:
+            self.respond_json({"error": "未找到对应番剧。"}, HTTPStatus.NOT_FOUND)
+            return
+        subject_id = int(anime.get("bangumi_subject_id", 0) or 0)
+        if subject_id <= 0:
+            self.respond_json({"error": "该番剧尚未绑定 Bangumi 条目。"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            client, settings = self._bangumi_client_from_settings()
+            username = self._bangumi_ensure_username(client, settings)
+            state = pull_subject_state(client, username, subject_id)
+            save_bangumi_subject_state(slug, state)
+        except BangumiError as exc:
+            status = HTTPStatus.UNAUTHORIZED if exc.status == 401 else HTTPStatus.BAD_GATEWAY
+            self.respond_json({"error": str(exc)}, status)
+            return
+
+        self.respond_json(
+            {
+                "ok": True,
+                "state": self._serialize_bangumi_state(state),
+            }
+        )
+
+    def sync_all_bangumi_subjects(self) -> None:
+        try:
+            client, settings = self._bangumi_client_from_settings()
+            username = self._bangumi_ensure_username(client, settings)
+        except BangumiError as exc:
+            status = HTTPStatus.UNAUTHORIZED if exc.status == 401 else HTTPStatus.BAD_GATEWAY
+            self.respond_json({"error": str(exc)}, status)
+            return
+
+        bound_entries = [
+            anime
+            for anime in load_catalog()
+            if int(anime.get("bangumi_subject_id", 0) or 0) > 0
+        ]
+        synced = 0
+        errors: list[str] = []
+        for index, anime in enumerate(bound_entries):
+            if index > 0:
+                time.sleep(0.15)
+            slug = str(anime["slug"])
+            subject_id = int(anime["bangumi_subject_id"])
+            try:
+                state = pull_subject_state(client, username, subject_id)
+                save_bangumi_subject_state(slug, state)
+                synced += 1
+            except BangumiError as exc:
+                errors.append(f"{anime.get('title', slug)}：{exc}")
+
+        self.respond_json(
+            {
+                "ok": True,
+                "total": len(bound_entries),
+                "synced": synced,
+                "failed": len(errors),
+                "errors": errors,
+            }
+        )
+
+    def update_anime_bangumi_status(self, slug: str) -> None:
+        anime = get_anime(slug)
+        if anime is None:
+            self.respond_json({"error": "未找到对应番剧。"}, HTTPStatus.NOT_FOUND)
+            return
+        subject_id = int(anime.get("bangumi_subject_id", 0) or 0)
+        if subject_id <= 0:
+            self.respond_json({"error": "该番剧尚未绑定 Bangumi 条目。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            body = self._read_json_body()
+            collection_type = int(body.get("type", 0))
+            if collection_type not in (1, 2, 3, 4, 5):
+                raise ValueError("收藏状态无效，请选择想看/在看/看过/搁置/抛弃。")
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "参数无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            client, settings = self._bangumi_client_from_settings()
+            username = self._bangumi_ensure_username(client, settings)
+            client.set_collection_status(subject_id, collection_type)
+            state = pull_subject_state(client, username, subject_id)
+            save_bangumi_subject_state(slug, state)
+        except BangumiError as exc:
+            status = HTTPStatus.UNAUTHORIZED if exc.status == 401 else HTTPStatus.BAD_GATEWAY
+            self.respond_json({"error": str(exc)}, status)
+            return
+
+        self.respond_json(
+            {
+                "ok": True,
+                "state": self._serialize_bangumi_state(state),
+            }
+        )
+
+    def update_anime_bangumi_episode(self, slug: str) -> None:
+        anime = get_anime(slug)
+        if anime is None:
+            self.respond_json({"error": "未找到对应番剧。"}, HTTPStatus.NOT_FOUND)
+            return
+        subject_id = int(anime.get("bangumi_subject_id", 0) or 0)
+        if subject_id <= 0:
+            self.respond_json({"error": "该番剧尚未绑定 Bangumi 条目。"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            body = self._read_json_body()
+            episode_number = int(body.get("episode_number", 0))
+            if episode_number <= 0:
+                raise ValueError("集数必须为大于 0 的整数。")
+            ep_status_type = int(body.get("status", 2))
+            if ep_status_type not in (0, 1, 2, 3):
+                raise ValueError("单集状态无效。")
+            mode = str(body.get("mode", "single") or "single")
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.respond_json({"error": str(exc) or "参数无效"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            client, settings = self._bangumi_client_from_settings()
+            username = self._bangumi_ensure_username(client, settings)
+            state = pull_subject_state(client, username, subject_id)
+            if int(state.get("collection_type", 0) or 0) == 0 and ep_status_type != 0:
+                client.set_collection_status(subject_id, 3)
+                state["collection_type"] = 3
+
+            episodes = state.get("episodes", [])
+            if mode == "upto":
+                targets = find_episodes_up_to(episodes, episode_number)
+                if not targets:
+                    raise BangumiError(
+                        f"在 Bangumi 条目 #{subject_id} 中未找到第 1~{episode_number} 集。",
+                        status=404,
+                    )
+                client.batch_set_episode_status(
+                    subject_id, [int(ep["id"]) for ep in targets], ep_status_type
+                )
+                target_ids = {int(ep["id"]) for ep in targets}
+                for ep in episodes:
+                    if int(ep["id"]) in target_ids:
+                        ep["status"] = ep_status_type
+            else:
+                target = find_episode_by_number(episodes, episode_number)
+                if target is None:
+                    raise BangumiError(
+                        f"在 Bangumi 条目 #{subject_id} 中未找到第 {episode_number} 集。",
+                        status=404,
+                    )
+                client.set_episode_status(int(target["id"]), ep_status_type)
+                target["status"] = ep_status_type
+
+            state["ep_status"] = compute_watched_count(episodes)
+            state["synced_at"] = time.time()
+            save_bangumi_subject_state(slug, state)
+            if ep_status_type == 2:
+                record_last_played_episode(slug, episode_number)
+                record_playback_activity(slug)
+        except BangumiError as exc:
+            if exc.status == 404:
+                status = HTTPStatus.NOT_FOUND
+            elif exc.status == 401:
+                status = HTTPStatus.UNAUTHORIZED
+            else:
+                status = HTTPStatus.BAD_GATEWAY
+            self.respond_json({"error": str(exc)}, status)
+            return
+
+        self.respond_json(
+            {
+                "ok": True,
+                "state": self._serialize_bangumi_state(state),
+            }
+        )
 
     def export_backup(self) -> None:
         try:
@@ -1289,6 +1870,33 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         self.redirect(target_url, HTTPStatus.FOUND)
 
 
+    def _stream_local_episode_file(
+        self,
+        anime: dict[str, Any],
+        slug: str,
+        episode_number: int,
+        *,
+        include_body: bool = True,
+        record_activity: bool = False,
+    ) -> None:
+        target_path = episode_file_for_number(
+            str(anime.get("local_media_dir", "") or ""), episode_number
+        )
+        if target_path is None:
+            self.send_error(HTTPStatus.NOT_FOUND, "Local episode not found")
+            return
+
+        def on_playback_started() -> None:
+            record_last_played_episode(slug, episode_number)
+            if record_activity:
+                record_playback_activity(slug)
+
+        self.respond_video_file(
+            target_path,
+            include_body=include_body,
+            on_playback_started=on_playback_started,
+        )
+
     def stream_local_episode(
         self, slug: str, episode_number: int, include_body: bool = True
     ) -> None:
@@ -1300,15 +1908,13 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND, "Local playback is not configured")
             return
 
-        target_path = episode_file_for_number(
-            str(anime.get("local_media_dir", "") or ""), episode_number
+        self._stream_local_episode_file(
+            anime,
+            slug,
+            episode_number,
+            include_body=include_body,
+            record_activity=self.animeko_token_present(),
         )
-        if target_path is None:
-            self.send_error(HTTPStatus.NOT_FOUND, "Local episode not found")
-            return
-
-        record_last_played_episode(slug, episode_number)
-        self.respond_video_file(target_path, include_body=include_body)
 
     def serve_mpv_playlist(
         self, slug: str, episode_number: int, include_body: bool = True
@@ -1328,7 +1934,8 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND, "Local episode not found")
             return
 
-        record_last_played_episode(slug, episode_number)
+        if include_body:
+            record_last_played_episode(slug, episode_number)
         base_url = f"http://{self.headers.get('Host', '127.0.0.1:8000')}"
         media_url = f"{base_url}/anime/{quote(slug)}/local-episode/{episode_number}"
         title = f"{anime.get('title', slug)} - 第 {episode_number} 集"
@@ -1436,7 +2043,12 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
         if include_body:
             self.wfile.write(payload)
 
-    def respond_video_file(self, path: Path, include_body: bool = True) -> None:
+    def respond_video_file(
+        self,
+        path: Path,
+        include_body: bool = True,
+        on_playback_started: Callable[[], None] | None = None,
+    ) -> None:
         file_size = path.stat().st_size
         start = 0
         end = file_size - 1
@@ -1477,17 +2089,45 @@ class AnimeRequestHandler(SimpleHTTPRequestHandler):
             return
 
         remaining = content_length
+        sent_bytes = 0
+        playback_recorded = False
+        probe_threshold = 64 * 1024
+
+        def maybe_record_playback() -> None:
+            nonlocal playback_recorded
+            if playback_recorded or on_playback_started is None:
+                return
+            # Avoid recording tiny range probes (e.g. bytes=0-1 or tail moov checks)
+            # while still recording small test clips streamed in full.
+            if file_size <= probe_threshold:
+                should_record = content_length == file_size and file_size > 0
+            else:
+                should_record = sent_bytes > probe_threshold
+            if should_record:
+                playback_recorded = True
+                on_playback_started()
+
+        if file_size <= probe_threshold:
+            maybe_record_playback()
+
         with path.open("rb") as source:
             source.seek(start)
             while remaining > 0:
-                chunk = source.read(min(1024 * 1024, remaining))
+                chunk_limit = (
+                    probe_threshold + 1
+                    if on_playback_started is not None and not playback_recorded
+                    else 1024 * 1024
+                )
+                chunk = source.read(min(chunk_limit, remaining))
                 if not chunk:
                     break
                 try:
                     self.wfile.write(chunk)
                 except (BrokenPipeError, ConnectionResetError):
                     break
+                sent_bytes += len(chunk)
                 remaining -= len(chunk)
+                maybe_record_playback()
 
     def normalize_playback_mode(self, value: str) -> str:
         return "local" if value == "local" else "online"

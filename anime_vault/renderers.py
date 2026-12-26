@@ -7,6 +7,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .bangumi import (
+    BANGUMI_TOKEN_URL,
+    COLLECTION_STATUS_LABELS,
+    watched_episode_numbers,
+)
 from .config import TEMPLATE_DIR
 from .media import list_video_files
 from .repository import load_episode_progress
@@ -43,7 +48,10 @@ def local_placeholder_url(title: str) -> str:
     return "data:image/svg+xml," + quote(svg, safe="/:;,+='")
 
 
-def render_card(anime: dict[str, Any]) -> str:
+def render_card(
+    anime: dict[str, Any],
+    bangumi_state: dict[str, Any] | None = None,
+) -> str:
     title = html.escape(anime["title"])
     subtitle = html.escape(anime["subtitle"])
     release_info = html.escape(anime["release_info"])
@@ -69,9 +77,18 @@ def render_card(anime: dict[str, Any]) -> str:
         if episode_count > 0
         else ""
     )
+    bgm_pill = ""
+    if bangumi_state and int(bangumi_state.get("subject_id", 0) or 0) > 0:
+        collection_type = int(bangumi_state.get("collection_type", 0) or 0)
+        ep_status = int(bangumi_state.get("ep_status", 0) or 0)
+        total_eps = int(bangumi_state.get("total_episodes", 0) or 0)
+        if collection_type > 0 or ep_status > 0:
+            status_label = COLLECTION_STATUS_LABELS.get(collection_type, "已绑定")
+            progress_suffix = f" {ep_status}/{total_eps}" if total_eps > 0 else (f" {ep_status}" if ep_status > 0 else "")
+            bgm_pill = f'<span class="poster-card__bgm-pill" data-bgm-type="{collection_type}">{html.escape(status_label + progress_suffix)}</span>'
     badges_markup = (
-        f'<div class="poster-card__badges">{badge}{ep_pill}</div>'
-        if (badge or ep_pill)
+        f'<div class="poster-card__badges">{badge}{ep_pill}{bgm_pill}</div>'
+        if (badge or ep_pill or bgm_pill)
         else ""
     )
     subtitle_markup = f'<p class="poster-card__subtitle">{subtitle}</p>' if subtitle else ""
@@ -164,6 +181,9 @@ def render_anime_form_page(
             values.get("playlist_episode_offset", "0"), quote=True
         ),
         "EPISODE_OTHER": html.escape(values.get("episode_other", ""), quote=True),
+        "BANGUMI_SUBJECT_ID": html.escape(
+            values.get("bangumi_subject_id", ""), quote=True
+        ),
     }
     return render_template("anime_form.html", context)
 
@@ -557,8 +577,145 @@ def render_video_player_stage(
     """.strip()
 
 
-def render_episode_section(anime: dict[str, Any]) -> str:
+def render_bangumi_section(
+    anime: dict[str, Any],
+    bangumi_settings: dict[str, Any],
+    bangumi_state: dict[str, Any] | None = None,
+) -> str:
+    slug = str(anime["slug"])
+    encoded_slug = quote(slug, safe="")
+    subject_id = int(anime.get("bangumi_subject_id", 0) or 0)
+    configured = bool(str(bangumi_settings.get("access_token", "") or "").strip())
+    title_query = html.escape(str(anime.get("title", "") or ""), quote=True)
+
+    if not configured:
+        bound_hint = (
+            f'（已填写条目 ID：{subject_id}）' if subject_id > 0 else ""
+        )
+        return f"""
+        <section class="bangumi-panel bangumi-panel--unconfigured">
+          <div class="bangumi-panel__head">
+            <div>
+              <p class="bangumi-panel__eyebrow">Bangumi Sync</p>
+              <h2>Bangumi 进度同步</h2>
+            </div>
+            <span class="backup-state" data-state="idle">未连接</span>
+          </div>
+          <p class="bangumi-panel__note">
+            尚未配置 Bangumi Personal Access Token{bound_hint}。请先返回
+            <a href="/">首页右上角「Bangumi」面板</a>填写令牌（<a href="{BANGUMI_TOKEN_URL}" target="_blank" rel="noreferrer">前往官方页面生成</a>），即可与 Animeko 共用追番进度。
+          </p>
+        </section>
+        """.strip()
+
+    if subject_id <= 0:
+        return f"""
+        <section class="bangumi-panel" data-bangumi-panel data-slug="{html.escape(slug, quote=True)}" data-bind-url="/anime/{encoded_slug}/bangumi/bind" data-search-url="/api/bangumi/search">
+          <div class="bangumi-panel__head">
+            <div>
+              <p class="bangumi-panel__eyebrow">Bangumi Sync</p>
+              <h2>Bangumi 进度同步</h2>
+            </div>
+            <span class="backup-state" data-state="empty">未绑定条目</span>
+          </div>
+          <div class="bangumi-bind-row">
+            <input class="bangumi-input" type="text" data-bangumi-search-input value="{title_query}" placeholder="搜索番剧名称，或直接粘贴 bgm.tv/subject/ID 链接">
+            <button class="backup-button" type="button" data-bangumi-search-button>搜索条目</button>
+            <button class="backup-button backup-button--secondary" type="button" data-bangumi-direct-bind>按 ID 绑定</button>
+          </div>
+          <div class="bangumi-results" data-bangumi-results hidden></div>
+          <p class="backup-message" data-bangumi-message role="status" aria-live="polite" data-state="info">绑定对应 Bangumi 条目后，即可在这里查看、标记并与 Animeko 同步追番进度。</p>
+        </section>
+        """.strip()
+
+    state = bangumi_state if bangumi_state and int(bangumi_state.get("subject_id", 0) or 0) == subject_id else {}
+    collection_type = int(state.get("collection_type", 0) or 0)
+    ep_status = int(state.get("ep_status", 0) or 0)
+    total_episodes = int(state.get("total_episodes", 0) or 0)
+    subject_name = str(state.get("subject_name", "") or f"条目 #{subject_id}")
+    synced_at = float(state.get("synced_at", 0.0) or 0.0)
+    status_options = []
+    for code in (1, 3, 2, 4, 5):
+        selected = " selected" if collection_type == code else ""
+        status_options.append(
+            f'<option value="{code}"{selected}>{COLLECTION_STATUS_LABELS[code]}</option>'
+        )
+    if collection_type == 0:
+        status_options.insert(0, '<option value="0" selected>未收藏</option>')
+
+    progress_text = f"{ep_status} / {total_episodes} 集" if total_episodes > 0 else f"已看 {ep_status} 集"
+    pct = min(100, int(round((ep_status / total_episodes) * 100))) if total_episodes > 0 else 0
+    episode_total = max(
+        total_episodes,
+        len(anime.get("playlist_episodes", []))
+        if anime.get("resource_type") == "playlist"
+        else int(anime.get("episode_count") or 0),
+    )
+    default_ep = min(max(1, ep_status + 1), episode_total) if episode_total > 0 else max(1, ep_status + 1)
+    sync_label = "已同步" if synced_at > 0 else "待同步"
+    sync_level = "ok" if synced_at > 0 else "warn"
+
+    return f"""
+    <section
+      class="bangumi-panel"
+      data-bangumi-panel
+      data-slug="{html.escape(slug, quote=True)}"
+      data-subject-id="{subject_id}"
+      data-bind-url="/anime/{encoded_slug}/bangumi/bind"
+      data-sync-url="/anime/{encoded_slug}/bangumi/sync"
+      data-status-url="/anime/{encoded_slug}/bangumi/status"
+      data-episode-url="/anime/{encoded_slug}/bangumi/episode"
+    >
+      <div class="bangumi-panel__head">
+        <div>
+          <p class="bangumi-panel__eyebrow">Bangumi Sync</p>
+          <h2>
+            <a class="bangumi-subject-link" href="https://bgm.tv/subject/{subject_id}" target="_blank" rel="noreferrer">{html.escape(subject_name)}</a>
+          </h2>
+        </div>
+        <div class="bangumi-panel__head-actions">
+          <span class="backup-state" data-bangumi-state data-state="{sync_level}">{sync_label}</span>
+          <button class="backup-button" type="button" data-bangumi-sync>同步进度</button>
+          <button class="backup-button backup-button--secondary" type="button" data-bangumi-unbind>解绑</button>
+        </div>
+      </div>
+      <div class="bangumi-progress-bar-wrap">
+        <div class="bangumi-progress-bar"><span data-bangumi-progress-fill style="width: {pct}%"></span></div>
+        <strong class="bangumi-progress-text" data-bangumi-progress-text>{html.escape(progress_text)}</strong>
+      </div>
+      <div class="bangumi-controls-row">
+        <label class="bangumi-inline-field">
+          <span>收藏状态</span>
+          <select class="bangumi-select" data-bangumi-status-select>
+            {"".join(status_options)}
+          </select>
+        </label>
+        <div class="bangumi-inline-field bangumi-mark-group">
+          <span>更新集数</span>
+          <div class="bangumi-mark-controls">
+            <input class="bangumi-input bangumi-input--ep" type="number" min="1" step="1" value="{default_ep}" data-bangumi-ep-input aria-label="集数编号">
+            <button class="backup-button" type="button" data-bangumi-mark-one>标记已看</button>
+            <button class="backup-button backup-button--secondary" type="button" data-bangumi-mark-upto>看到本集</button>
+          </div>
+        </div>
+      </div>
+      <p class="backup-message" data-bangumi-message role="status" aria-live="polite" data-state="info">点击“同步进度”可拉取 Bangumi / Animeko 最新追番状态。</p>
+    </section>
+    """.strip()
+
+
+def render_episode_section(
+    anime: dict[str, Any],
+    bangumi_state: dict[str, Any] | None = None,
+) -> str:
     mode = playback_mode(anime)
+    bgm_watched = (
+        watched_episode_numbers(bangumi_state.get("episodes", []))
+        if bangumi_state
+        and int(bangumi_state.get("subject_id", 0) or 0) == int(anime.get("bangumi_subject_id", 0) or 0)
+        and int(bangumi_state.get("subject_id", 0) or 0) > 0
+        else set()
+    )
     playlist_episodes = (
         anime.get("playlist_episodes", [])
         if anime.get("resource_type") == "playlist"
@@ -623,18 +780,24 @@ def render_episode_section(anime: dict[str, Any]) -> str:
                     if progress_text
                     else '<span class="episode-card__progress" data-progress-label hidden></span>'
                 )
+                bgm_badge = (
+                    '<span class="episode-card__bgm-badge" data-bgm-watched-badge>BGM 已看</span>'
+                    if local_episode_number in bgm_watched
+                    else ""
+                )
                 try:
                     relative_title = file_path.relative_to(base_dir).as_posix()
                 except ValueError:
                     relative_title = file_path.name
                 group["items"].append(
                     """
-                    <a class="episode-card{active}" href="{episode_url}" title="{relative_title}" data-local-episode data-episode-number="{episode}" data-episode-title="{title}" data-progress-position="{position}" data-progress-duration="{duration}" data-progress-completed="{completed}">
+                    <a class="episode-card{active}" href="{episode_url}" title="{relative_title}" data-local-episode data-episode-number="{episode}" data-bgm-episode="{local_episode}" data-episode-title="{title}" data-progress-position="{position}" data-progress-duration="{duration}" data-progress-completed="{completed}">
                       <span class="episode-card__roman">{local_episode}</span>
                       <span class="episode-card__label">{label}</span>
                       <span class="episode-card__title">{episode_name}</span>
                       {source_markup}
                       {progress_markup}
+                      {bgm_badge}
                     </a>
                     """.strip().format(
                         active=active,
@@ -650,6 +813,7 @@ def render_episode_section(anime: dict[str, Any]) -> str:
                         episode_name=html.escape(episode_name),
                         source_markup=source_markup,
                         progress_markup=progress_markup,
+                        bgm_badge=bgm_badge,
                         position=html.escape(f"{position_seconds:.3f}", quote=True),
                         duration=html.escape(f"{duration_seconds:.3f}", quote=True),
                         completed="1" if completed else "0",
@@ -689,20 +853,28 @@ def render_episode_section(anime: dict[str, Any]) -> str:
                 if episode_title
                 else ""
             )
+            display_ep = display_episode_number(anime, episode_number)
+            bgm_badge = (
+                '<span class="episode-card__bgm-badge" data-bgm-watched-badge>BGM 已看</span>'
+                if display_ep in bgm_watched
+                else ""
+            )
             episode_items.append(
                 """
-                <a class="episode-card{active}" href="/anime/{slug}/episode/{episode}" target="_blank" rel="noreferrer noopener" title="{title}">
+                <a class="episode-card{active}" href="/anime/{slug}/episode/{episode}" target="_blank" rel="noreferrer noopener" title="{title}" data-episode-number="{display_episode}" data-bgm-episode="{display_episode}">
                   <span class="episode-card__roman">{display_episode}</span>
                   <span class="episode-card__label">第 {display_episode} 集</span>
                   {title_markup}
+                  {bgm_badge}
                 </a>
                 """.strip().format(
                     active=active,
                     slug=quote(anime["slug"]),
                     episode=episode_number,
-                    display_episode=display_episode_number(anime, episode_number),
+                    display_episode=display_ep,
                     title=html.escape(episode_title, quote=True),
                     title_markup=title_markup,
+                    bgm_badge=bgm_badge,
                 )
             )
         episodes = "\n".join(episode_items)
